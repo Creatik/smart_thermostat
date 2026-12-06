@@ -39,6 +39,8 @@ from .helpers import (
     usable_trv_local as _usable_trv_local,
     local_is_stuck as _local_is_stuck,
     trv_write_gate as _trv_write_gate,
+    trv_mode_mismatch as _trv_mode_mismatch,
+    quantize_trv_write as _quantize_trv_write,
     weather_suppressed as _weather_suppressed,
     weather_release_room_short as _weather_release_room_short,
     ttt_sample_mpd as _ttt_sample_mpd,
@@ -102,6 +104,9 @@ class SmartOffsetController:
         # hvac mode anti-spam
         self.last_hvac_mode: Optional[str] = None
         self._prev_hvac_mode_config: Optional[str] = None
+        # сверка режима устройства (гостиная 01–03.12: потерянный heat)
+        self._last_hvac_mode_sent = 0.0
+        self.trv_mode_sync = "unknown"
 
         # boost
         self._boost_unsub = None
@@ -1231,12 +1236,42 @@ class SmartOffsetController:
         urgency: ``normal`` | ``urgent`` (недогрев/boost) | ``forced`` (прокрутка)
         | ``shutdown`` (одна команда минимума при выключении).
         Не шлём, если на устройстве уже то же или оба числа у упора клапана;
-        urgent не чаще 3 мин; потолок команд/час на всех, кроме shutdown;
-        при −0.01/stuck — раз в час.
+        urgent не чаще 10 мин; потолок команд/час на всех, кроме shutdown;
+        при −0.01/stuck — раз в час. Перед радио уставка квантуется до 1°.
         """
         now = self.hass.loop.time()
+        temp = _quantize_trv_write(
+            temp,
+            float(TRV_WRITE_QUANTUM),
+            ceil=urgency in ("urgent", "forced"),
+        )
         state = self.hass.states.get(entity_id)
         climate_state = None if state is None else state.state
+        # Гистерезис после квантования: гостиная 02.12 — расчёт дребезжал
+        # 22.4↔22.6, квант давал 22↔23 каждые ~20 мин (~40 команд/сутки).
+        # Мелкий шаг ВВЕРХ (< TRV_HYSTERESIS) к уже стоящему не пишем;
+        # накопится ≥1° — отправим. Не режем: forced/shutdown,
+        # mismatch-переотправку (force), шаг вниз (посадка/перелёт —
+        # инвариант 12) и подъём к полу недогрева (инвариант 11).
+        toward_floor = (
+            self.last_error is not None
+            and self.last_error > 0.0
+            and self.last_set is not None
+            and self._prev_room_temp is not None
+            and self.last_set
+            < float(self._prev_room_temp) + UNDERHEAT_TRV_MARGIN - 1e-9
+        )
+        if (
+            urgency in ("normal", "urgent")
+            and not self._force_next_control
+            and self.last_set is not None
+            and not toward_floor
+            and temp > self.last_set + 1e-9
+            and temp - self.last_set < float(TRV_HYSTERESIS) - 1e-9
+        ):
+            if self.last_action in (None, "", "init", "hold", "skipped_no_change"):
+                self.last_action = "skipped_no_change"
+            return False
         cooldown = float(self.opt(CONF_COOLDOWN_SEC) or DEFAULT_COOLDOWN_SEC)
         reported = None
         if state is not None:
@@ -1299,10 +1334,14 @@ class SmartOffsetController:
             self.last_action = "set_failed"
             return False
 
-    async def _set_trv_hvac_mode(self, entity_id: str, mode: HVACMode | str) -> bool:
+    async def _set_trv_hvac_mode(
+        self, entity_id: str, mode: HVACMode | str, *, force: bool = False
+    ) -> bool:
         mode_val = mode.value if isinstance(mode, HVACMode) else str(mode)
 
-        if self.last_hvac_mode == mode_val:
+        # force — переотправка по сверке режима: потерянная команда не
+        # должна запираться дедупом (гостиная 01–03.12, сутки в off).
+        if self.last_hvac_mode == mode_val and not force:
             return False
 
         try:
@@ -1313,6 +1352,7 @@ class SmartOffsetController:
                 blocking=False,
             )
             self.last_hvac_mode = mode_val
+            self._last_hvac_mode_sent = self.hass.loop.time()
             return True
         except Exception as e:
             LOGGER.error(
@@ -3101,6 +3141,7 @@ class SmartOffsetController:
                 cooldown = float(
                     self.opt(CONF_COOLDOWN_SEC) or DEFAULT_COOLDOWN_SEC
                 )
+                cooldown = max(cooldown, float(TRV_MISMATCH_RESEND_SEC))
                 if self._local_stuck:
                     cooldown = max(cooldown, float(TRV_STUCK_RESEND_SEC))
                 elapsed = now_mono - float(self.last_change or 0.0)
@@ -3116,6 +3157,41 @@ class SmartOffsetController:
                     self._force_next_control = True
             elif inp.trv_reported_setpoint is not None:
                 self.trv_setpoint_sync = "ok"
+
+            # Верификация режима: живой state устройства vs командуемый heat.
+            # Гостиная 01–03.12: голова в system_mode=off, HA-снимок устарел,
+            # единственный set_hvac_mode(heat) потерялся — дедуп молчал сутки.
+            # Переотправка с backoff (не каждый тик), мёртвая голова — раз в час.
+            if inp.hvac_mode == HVACMode.HEAT.value:
+                reported_mode = (
+                    None
+                    if inp.climate_state is None
+                    else str(inp.climate_state.state).lower()
+                )
+                if reported_mode in (None, "unknown", "unavailable"):
+                    self.trv_mode_sync = "unknown"
+                elif reported_mode == HVACMode.HEAT.value:
+                    self.trv_mode_sync = "ok"
+                else:
+                    self.trv_mode_sync = "mismatch"
+                    if _trv_mode_mismatch(
+                        reported_mode,
+                        HVACMode.HEAT.value,
+                        now=now_mono,
+                        last_sent=self._last_hvac_mode_sent,
+                        resend_sec=float(TRV_MODE_MISMATCH_RESEND_SEC),
+                        radio_dead=self._trv_radio_dead(inp.climate_entity),
+                        stuck_resend_sec=float(TRV_STUCK_RESEND_SEC),
+                    ):
+                        LOGGER.warning(
+                            "TRV %s: режим на устройстве '%s' ≠ heat — "
+                            "переотправка set_hvac_mode",
+                            inp.climate_entity,
+                            reported_mode,
+                        )
+                        await self._set_trv_hvac_mode(
+                            inp.climate_entity, HVACMode.HEAT, force=True
+                        )
 
             # Valve exercise (обслуживание клапана)
             exercise_days = int(self.opt(CONF_VALVE_EXERCISE_DAYS) or 0)

@@ -1,6 +1,7 @@
 """Чистые вспомогательные функции (без зависимостей от Home Assistant)."""
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime, time, timedelta
 from typing import Any, Optional
@@ -698,6 +699,30 @@ def round_step(v: float, step: float) -> float:
     return round(v / step) * step
 
 
+def quantize_trv_write(
+    value: float,
+    quantum: float = 1.0,
+    *,
+    ceil: bool = False,
+) -> float:
+    """Округлить уставку перед радио, чтобы не дёргать шток на 0.5°.
+
+    При недогреве ``ceil=True`` — не округлять вниз: пол 23.4 не должен
+    стать 23 и прикрыть клапан.
+    """
+    try:
+        q = float(quantum)
+        v = float(value)
+    except (TypeError, ValueError):
+        return value
+    if q <= 0:
+        return v
+    n = v / q
+    if ceil:
+        return math.ceil(n - 1e-12) * q
+    return round(n) * q
+
+
 def to_float(value: Any) -> Optional[float]:
     """Преобразовать значение (state/attr) в float.
 
@@ -761,6 +786,44 @@ def usable_trv_local(
     return v
 
 
+def trv_mode_mismatch(
+    reported_state: str | None,
+    desired_mode: str,
+    *,
+    now: float,
+    last_sent: float,
+    resend_sec: float,
+    radio_dead: bool = False,
+    stuck_resend_sec: float = 3600,
+) -> bool:
+    """Голова не в том режиме, который мы командуем — пора переотправить.
+
+    Гостиная 01–03.12: устройство ушло в system_mode=off (HA-снимок «heat»
+    устарел), set_hvac_mode(heat) отправлен один раз и потерялся, а дедуп
+    по last_hvac_mode больше не повторял — комната мёрзла сутки при
+    offset=+6. Сверка живого state устройства с backoff, как у уставки.
+
+    ``reported_state`` — state реальной climate-сущности (heat/off/...).
+    None / unknown / unavailable — не судим (нет данных, не мисматч).
+    Мёртвая голова (radio_dead) получает probe не чаще раза в час.
+    """
+    if reported_state in (None, "", "unknown", "unavailable"):
+        return False
+    if str(reported_state).lower() == str(desired_mode).lower():
+        return False
+    try:
+        now_f = float(now)
+        last = float(last_sent or 0.0)
+        cd = float(resend_sec)
+    except (TypeError, ValueError):
+        return False
+    if radio_dead:
+        cd = max(cd, float(stuck_resend_sec))
+    if last > 0.0 and (now_f - last) < cd:
+        return False
+    return True
+
+
 def trv_write_gate(
     *,
     climate_state: str | None,
@@ -776,7 +839,7 @@ def trv_write_gate(
     reported_eps: float = 0.3,
     urgent_min_sec: float = 180,
     writes_last_hour: int = 0,
-    max_writes_per_hour: int = 12,
+    max_writes_per_hour: int = 6,
     saturate_hi: float | None = None,
     saturate_margin: float = 1.0,
 ) -> str | None:

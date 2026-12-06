@@ -489,9 +489,16 @@ LOCAL_STUCK_COMMAND_SEC = 1800     # столько уже командовал�
 # set_temperature каждую минуту (hold/approach в обход cooldown) и добивал
 # Zigbee / батареи Yandex TRV. Антиспам жёстче «просто cooldown»:
 TRV_STUCK_RESEND_SEC = 3600       # local stuck / −0.01 — probe раз в час
-TRV_URGENT_MIN_SEC = 180          # даже недогрев/boost не чаще 3 мин
-TRV_MAX_WRITES_PER_HOUR = 12      # потолок команд на голову (shutdown — одна команда закрытия)
+TRV_URGENT_MIN_SEC = 600          # даже недогрев/boost не чаще 10 мин
+TRV_MAX_WRITES_PER_HOUR = 6       # потолок команд на голову (shutdown — одна команда закрытия)
 TRV_REPORTED_EPS = 0.3            # уже на устройстве (±) — не слать снова
+TRV_WRITE_QUANTUM = 1.0           # радио: 24, не 23.5 — шток Yandex ходит дискретно
+TRV_MISMATCH_RESEND_SEC = 900     # потерянная команда — не чаще 15 мин
+# Гостиная 01–03.12: голова ушла в system_mode=off, HA-снимок «heat» устарел.
+# set_hvac_mode отправлен один раз, потерялся — дедуп по last_hvac_mode больше
+# не повторял, комната мёрзла сутки при offset=6. Сверка режима с backoff:
+TRV_MODE_MISMATCH_RESEND_SEC = 900  # переотправка heat не чаще 15 мин
+TRV_HYSTERESIS = 1.0                # дребезг 22↔23 (гостиная 02.12): шаг < 1° не пишем
 
 # Погодная надбавка на клапане, уже открытом до упора, только раздувает
 # ошибку (цель 25 при комнате 22 и TRV 30). Снимаем, пока уставка не

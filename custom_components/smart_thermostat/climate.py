@@ -241,6 +241,7 @@ class SmartThermostatVirtual(ClimateEntity):
                 self.controller, "trv_reported_setpoint", None
             ),
             "setpoint_sync": getattr(self.controller, "trv_setpoint_sync", "unknown"),
+            "mode_sync": getattr(self.controller, "trv_mode_sync", "unknown"),
             "valve_switch": getattr(self.controller, "_get_valve_switch", lambda: None)(),
         }
 

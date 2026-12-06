@@ -10,7 +10,7 @@ _PKG = Path(__file__).resolve().parents[1] / "custom_components" / "smart_thermo
 if str(_PKG) not in sys.path:
     sys.path.insert(0, str(_PKG))
 
-from helpers import trv_write_gate  # noqa: E402
+from helpers import quantize_trv_write, trv_write_gate  # noqa: E402
 
 
 class TestTrvWriteGate(unittest.TestCase):
@@ -276,6 +276,32 @@ class TestTrvWriteGate(unittest.TestCase):
                 urgency="urgent",
                 urgent_min_sec=180.0,
             )
+        )
+
+
+    def test_quantize_nearest(self):
+        self.assertEqual(quantize_trv_write(23.4, 1.0), 23.0)
+        self.assertEqual(quantize_trv_write(23.5, 1.0), 24.0)
+        self.assertEqual(quantize_trv_write(30.0, 1.0), 30.0)
+
+    def test_quantize_ceil_does_not_drop_underheat_floor(self):
+        self.assertEqual(quantize_trv_write(23.1, 1.0, ceil=True), 24.0)
+        self.assertEqual(quantize_trv_write(23.0, 1.0, ceil=True), 23.0)
+
+    def test_hour_budget_six(self):
+        self.assertEqual(
+            trv_write_gate(
+                climate_state="heat",
+                last_set=22.0,
+                desired=26.0,
+                now=5000.0,
+                last_change=0.0,
+                cooldown_sec=600.0,
+                urgency="urgent",
+                writes_last_hour=6,
+                max_writes_per_hour=6,
+            ),
+            "rate_limited",
         )
 
 
