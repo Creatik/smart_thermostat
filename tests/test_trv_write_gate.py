@@ -287,6 +287,7 @@ class TestTrvWriteGate(unittest.TestCase):
     def test_quantize_ceil_does_not_drop_underheat_floor(self):
         self.assertEqual(quantize_trv_write(23.1, 1.0, ceil=True), 24.0)
         self.assertEqual(quantize_trv_write(23.0, 1.0, ceil=True), 23.0)
+        self.assertEqual(quantize_trv_write(22.5, 1.0, ceil=True), 23.0)
 
     def test_hour_budget_six(self):
         self.assertEqual(

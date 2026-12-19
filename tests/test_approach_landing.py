@@ -111,6 +111,14 @@ class ApproachTrvCeilingTests(unittest.TestCase):
         self.assertIsNotNone(ceil)
         self.assertAlmostEqual(ceil, floor, places=6)
 
+    def test_underheat_floor_rounds_up(self):
+        """Детская 19.12: 22.3 + 0.8 не должно стать TRV 23.0."""
+        floor = underheat_trv_floor(
+            22.3, 0.7, 0.3, margin=TRV_MARGIN, step=0.5
+        )
+        self.assertEqual(floor, 23.5)
+        self.assertGreaterEqual(floor, 22.3 + TRV_MARGIN)
+
     def test_hold_keeps_ceiling_just_past_band(self):
         """Детская 18.11: e чуть за полосой, local горячий — не открывать 30."""
         db = 0.3

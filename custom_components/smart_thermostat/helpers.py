@@ -196,17 +196,23 @@ def underheat_trv_floor(
     error: float,
     deadband: float,
     margin: float = _UNDERHEAT_TRV_MARGIN,
+    step: float | None = None,
 ) -> float | None:
     """Нижняя граница уставки TRV при недогреве, иначе None.
 
     Любой недогрев (error > 0), не только за deadband: иначе при
     e=0.4 / deadband=0.5 и offset≈−3 уставка TRV < room и клапан
     закрыт («цель выше, батарея холодная» — гостиная 96% TRV<room).
-    ``deadband`` зарезервирован для совместимости вызова.
+    ``deadband`` зарезервирован для совместимости вызова. При переданном
+    ``step`` пол округляется вверх: округление к ближайшему могло опустить
+    уставку ниже room+margin и закрыть клапан при недогреве.
     """
     _ = deadband
     if error > 0:
-        return float(t_room) + float(margin)
+        floor = float(t_room) + float(margin)
+        if step is not None:
+            return quantize_trv_write(floor, step, ceil=True)
+        return floor
     return None
 
 

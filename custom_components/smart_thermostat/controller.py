@@ -2464,12 +2464,10 @@ class SmartOffsetController:
         )
         # Недогрев в deadband: не держать TRV ниже room+margin
         floor_trv = _underheat_trv_floor(
-            inp.t_room, e, deadband, margin=UNDERHEAT_TRV_MARGIN
+            inp.t_room, e, deadband, margin=UNDERHEAT_TRV_MARGIN, step=step_min
         )
         if floor_trv is not None and baseline < floor_trv:
-            baseline = _round_step(
-                _clamp(floor_trv, trv_min, trv_max), step_min
-            )
+            baseline = _clamp(floor_trv, trv_min, trv_max)
         # Перелёт: не держать target+offset выше комнаты — иначе клапан
         # снова откроется, когда local TRV чуть остынет.
         ceiling_trv = _overshoot_trv_ceiling(
@@ -2510,8 +2508,13 @@ class SmartOffsetController:
                 baseline = _round_step(
                     _clamp(approach_ceil, trv_min, trv_max), step_min
                 )
+                if floor_trv is not None and baseline < floor_trv:
+                    baseline = _clamp(floor_trv, trv_min, trv_max)
                 approach_capped = True
         self.last_baseline = baseline
+        at_underheat_floor = (
+            floor_trv is not None and baseline <= floor_trv + 1e-9
+        )
 
         target_changed = (
             self._last_room_target is not None
@@ -2527,9 +2530,12 @@ class SmartOffsetController:
                 # Скачок цели вверх — срочно; вниз/init — через cooldown.
                 urg = (
                     "urgent"
-                    if target_changed
-                    and self.last_set is not None
-                    and baseline > self.last_set + 1e-9
+                    if at_underheat_floor
+                    or (
+                        target_changed
+                        and self.last_set is not None
+                        and baseline > self.last_set + 1e-9
+                    )
                     else "normal"
                 )
                 wrote = await self._set_trv_temperature(
@@ -2569,7 +2575,11 @@ class SmartOffsetController:
             and self.last_set is not None
             and self.last_set > baseline + 1e-9
         ):
-            wrote = await self._set_trv_temperature(inp.climate_entity, baseline)
+            wrote = await self._set_trv_temperature(
+                inp.climate_entity,
+                baseline,
+                urgency="urgent" if at_underheat_floor else "normal",
+            )
             if wrote:
                 self.last_action = "approach_close"
                 self.last_target_trv = baseline
@@ -2949,10 +2959,10 @@ class SmartOffsetController:
         # Анти-недогрев: при e > deadband уставка TRV не ниже room+margin,
         # иначе физический клапан закрыт при «нужно греть» (offset у −3…−6).
         floor_trv = _underheat_trv_floor(
-            t_room, e, deadband, margin=UNDERHEAT_TRV_MARGIN
+            t_room, e, deadband, margin=UNDERHEAT_TRV_MARGIN, step=step_min
         )
         if floor_trv is not None and t_trv < floor_trv:
-            t_trv = _round_step(floor_trv, step_min)
+            t_trv = floor_trv
 
         # Анти-перелёт: при комнате выше цели TRV не выше room−margin,
         # иначе idle + target+offset снова открывает клапан (спальня).
@@ -2970,6 +2980,8 @@ class SmartOffsetController:
         approach_capped = False
         if approach_ceil is not None and t_trv > approach_ceil + 1e-9:
             t_trv = _round_step(approach_ceil, step_min)
+            if floor_trv is not None and t_trv < floor_trv:
+                t_trv = floor_trv
             approach_capped = True
             await self._apply_approach_offset(inp, room_rising)
             # Остаточное тепло догреет — внешний клапан закрыть, если есть
@@ -3041,9 +3053,12 @@ class SmartOffsetController:
                         self.last_action = "anti_chatter"
                         return
 
+        at_underheat_floor = (
+            floor_trv is not None and t_trv <= floor_trv + 1e-9
+        )
         urg = (
             "urgent"
-            if (underheat_raise or self._force_next_control)
+            if (underheat_raise or self._force_next_control or at_underheat_floor)
             else "normal"
         )
         success = await self._set_trv_temperature(
