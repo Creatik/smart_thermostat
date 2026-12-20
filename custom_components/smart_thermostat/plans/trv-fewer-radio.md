@@ -17,14 +17,15 @@ ST (v2.4.3):
 - уставка на радио **кратнa 1°** (при недогреве округление вверх)
 - потерянная команда — повтор не чаще **15 мин**
 
-Z2M: внешний конвертер `external_converters/tuya_thermostat_r01.js`
-(уже в configuration.yaml). Дефолт после configure/интервью:
+Z2M: `zigbee2mqtt/external_converters/tuya_thermostat_r01.js`
+(в configuration.yaml). **Дефолт для всех YNDX-00518**, не ручная правка:
 
 - `localTemp` push 5…30 мин / 0.5°, **без Read/MQTT get**
-- уставка — только когда меняется (не каждые 2 мин)
+- уставка — только когда меняется
+- `reconfigureReportingsOnDeviceAnnounce` — после батареек снова те же интервалы
 
-24.11 вручную то же накатили на три головы; конвертер, чтобы после
-батареек/reconfigure не вернулось min 1 мин / max 2 мин.
+Модель в registry: `… (push localTemp, rare reporting)`.
+12.12: конвертер обновлён, configure на три головы — ok.
 
 ## Что не трогаем
 

@@ -1532,6 +1532,30 @@ def window_control_target(
     return min(cur, eco)
 
 
+def window_write_cooldown(
+    base_cooldown: float,
+    window_open: bool,
+    window_cooldown: float,
+) -> float:
+    """Пауза между записями на TRV, растянутая при открытом окне.
+
+    Логику цели окно не меняет (её режет ``window_control_target``); здесь
+    только частота радио — при открытом окне греем в улицу, и дрожать
+    уставкой бессмысленно.
+    """
+    try:
+        base = float(base_cooldown)
+    except (TypeError, ValueError):
+        return base_cooldown
+    if not window_open:
+        return base
+    try:
+        wc = float(window_cooldown)
+    except (TypeError, ValueError):
+        return base
+    return max(base, wc)
+
+
 def commit_debounced_bool(
     raw: bool,
     committed: bool,

@@ -57,6 +57,7 @@ from .helpers import (
     should_arrival_warmup as _should_arrival_warmup,
     window_regime_offset as _window_regime_offset,
     window_control_target as _window_control_target,
+    window_write_cooldown as _window_write_cooldown,
     valve_learning_blocked as _valve_learning_blocked,
     valve_ref_setpoint as _valve_ref_setpoint,
     heat_delivery_state as _heat_delivery_state,
@@ -1272,7 +1273,11 @@ class SmartOffsetController:
             if self.last_action in (None, "", "init", "hold", "skipped_no_change"):
                 self.last_action = "skipped_no_change"
             return False
-        cooldown = float(self.opt(CONF_COOLDOWN_SEC) or DEFAULT_COOLDOWN_SEC)
+        cooldown = _window_write_cooldown(
+            float(self.opt(CONF_COOLDOWN_SEC) or DEFAULT_COOLDOWN_SEC),
+            self.window_is_open,
+            float(WINDOW_OPEN_WRITE_COOLDOWN_SEC),
+        )
         reported = None
         if state is not None:
             reported = _to_float((state.attributes or {}).get("temperature"))
@@ -3153,8 +3158,10 @@ class SmartOffsetController:
                 and abs(inp.trv_reported_setpoint - self.last_set) > 0.5
             ):
                 self.trv_setpoint_sync = "mismatch"
-                cooldown = float(
-                    self.opt(CONF_COOLDOWN_SEC) or DEFAULT_COOLDOWN_SEC
+                cooldown = _window_write_cooldown(
+                    float(self.opt(CONF_COOLDOWN_SEC) or DEFAULT_COOLDOWN_SEC),
+                    self.window_is_open,
+                    float(WINDOW_OPEN_WRITE_COOLDOWN_SEC),
                 )
                 cooldown = max(cooldown, float(TRV_MISMATCH_RESEND_SEC))
                 if self._local_stuck:
@@ -3194,7 +3201,11 @@ class SmartOffsetController:
                         HVACMode.HEAT.value,
                         now=now_mono,
                         last_sent=self._last_hvac_mode_sent,
-                        resend_sec=float(TRV_MODE_MISMATCH_RESEND_SEC),
+                        resend_sec=_window_write_cooldown(
+                            float(TRV_MODE_MISMATCH_RESEND_SEC),
+                            self.window_is_open,
+                            float(WINDOW_OPEN_WRITE_COOLDOWN_SEC),
+                        ),
                         radio_dead=self._trv_radio_dead(inp.climate_entity),
                         stuck_resend_sec=float(TRV_STUCK_RESEND_SEC),
                     ):

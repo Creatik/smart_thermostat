@@ -10,7 +10,7 @@ _PKG = Path(__file__).resolve().parents[1] / "custom_components" / "smart_thermo
 if str(_PKG) not in sys.path:
     sys.path.insert(0, str(_PKG))
 
-from helpers import quantize_trv_write, trv_write_gate  # noqa: E402
+from helpers import quantize_trv_write, trv_write_gate, window_write_cooldown  # noqa: E402
 
 
 class TestTrvWriteGate(unittest.TestCase):
@@ -304,6 +304,18 @@ class TestTrvWriteGate(unittest.TestCase):
             ),
             "rate_limited",
         )
+
+    def test_window_write_cooldown_stretches_only_when_open(self):
+        self.assertEqual(window_write_cooldown(600.0, False, 1800.0), 600.0)
+        self.assertEqual(window_write_cooldown(600.0, True, 1800.0), 1800.0)
+
+    def test_window_write_cooldown_never_shortens(self):
+        # окно не должно резать уже более длинный cooldown
+        self.assertEqual(window_write_cooldown(3600.0, True, 1800.0), 3600.0)
+
+    def test_window_write_cooldown_bad_input_keeps_base(self):
+        self.assertEqual(window_write_cooldown(600.0, True, None), 600.0)
+        self.assertEqual(window_write_cooldown(600.0, True, "x"), 600.0)
 
 
 if __name__ == "__main__":
