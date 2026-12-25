@@ -830,6 +830,28 @@ def trv_mode_mismatch(
     return True
 
 
+def trv_setpoint_resend_due(
+    *,
+    now: float,
+    last_write: float,
+    last_attempt: float,
+    resend_sec: float,
+    radio_dead: bool = False,
+    stuck_resend_sec: float = 3600,
+) -> bool:
+    """Пора ли повторить mismatch-запись с учётом отклонённых попыток."""
+    try:
+        now_f = float(now)
+        last = max(float(last_write or 0.0), float(last_attempt or 0.0))
+        cooldown = max(
+            float(resend_sec),
+            float(stuck_resend_sec) if radio_dead else 0.0,
+        )
+    except (TypeError, ValueError):
+        return False
+    return last <= 0.0 or now_f - last >= cooldown
+
+
 def trv_write_gate(
     *,
     climate_state: str | None,
@@ -906,7 +928,8 @@ def trv_write_gate(
                 return value is not None and float(value) >= rail - 1e-9
 
             if _on_rail(desired_f) and (
-                _on_rail(reported_setpoint) or _on_rail(last_set)
+                _on_rail(reported_setpoint)
+                or (reported_setpoint is None and _on_rail(last_set))
             ):
                 return "already_on_device"
         except (TypeError, ValueError):

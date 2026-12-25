@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.6] - 2026-12-25
+
+### Fixed
+- Mismatch-backoff учитывает отклонённые попытки и снимает одноразовый force.
+- Старый максимум в памяти не блокирует восстановление фактической уставки TRV.
+- Отсутствие reported-уставки отображается как `setpoint_sync=unknown`.
+
+### Changed
+- Контроллер разделён на радиослой, расписание, окно и обучение offset.
+- Общий расчёт пола прогрева для скачка цели, холодного старта и прихода домой.
+- Тестовый набор расширен до 224 проверок.
+
 ## [2.4.1] - 2026-11-15
 
 ### Fixed

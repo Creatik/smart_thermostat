@@ -10,7 +10,12 @@ _PKG = Path(__file__).resolve().parents[1] / "custom_components" / "smart_thermo
 if str(_PKG) not in sys.path:
     sys.path.insert(0, str(_PKG))
 
-from helpers import quantize_trv_write, trv_write_gate, window_write_cooldown  # noqa: E402
+from helpers import (  # noqa: E402
+    quantize_trv_write,
+    trv_setpoint_resend_due,
+    trv_write_gate,
+    window_write_cooldown,
+)
 
 
 class TestTrvWriteGate(unittest.TestCase):
@@ -259,6 +264,25 @@ class TestTrvWriteGate(unittest.TestCase):
             )
         )
 
+    def test_rail_memory_does_not_hide_lost_command(self):
+        """Память 30 не подтверждает открытие, если голова сообщила 20."""
+        self.assertIsNone(
+            trv_write_gate(
+                climate_state="heat",
+                last_set=30.0,
+                desired=30.0,
+                now=5000.0,
+                last_change=0.0,
+                cooldown_sec=600.0,
+                reported_setpoint=20.0,
+                reported_eps=0.3,
+                saturate_hi=30.0,
+                saturate_margin=1.0,
+                urgency="urgent",
+                urgent_min_sec=180.0,
+            )
+        )
+
     def test_rail_does_not_hide_a_real_open(self):
         """Голова на 22, нужно 30 — это ход клапана, его надо послать."""
         self.assertIsNone(
@@ -278,6 +302,46 @@ class TestTrvWriteGate(unittest.TestCase):
             )
         )
 
+
+    def test_setpoint_resend_initial_attempt(self):
+        self.assertTrue(
+            trv_setpoint_resend_due(
+                now=100.0,
+                last_write=0.0,
+                last_attempt=0.0,
+                resend_sec=900.0,
+            )
+        )
+
+    def test_setpoint_resend_waits_after_rejected_attempt(self):
+        common = {
+            "last_write": 1000.0,
+            "last_attempt": 5000.0,
+            "resend_sec": 900.0,
+        }
+        self.assertFalse(trv_setpoint_resend_due(now=5800.0, **common))
+        self.assertTrue(trv_setpoint_resend_due(now=5900.0, **common))
+
+    def test_setpoint_resend_dead_radio_waits_hour(self):
+        common = {
+            "last_write": 1000.0,
+            "last_attempt": 5000.0,
+            "resend_sec": 900.0,
+            "radio_dead": True,
+            "stuck_resend_sec": 3600.0,
+        }
+        self.assertFalse(trv_setpoint_resend_due(now=8500.0, **common))
+        self.assertTrue(trv_setpoint_resend_due(now=8600.0, **common))
+
+    def test_setpoint_resend_uses_later_successful_write(self):
+        self.assertFalse(
+            trv_setpoint_resend_due(
+                now=6800.0,
+                last_write=6000.0,
+                last_attempt=5000.0,
+                resend_sec=900.0,
+            )
+        )
 
     def test_quantize_nearest(self):
         self.assertEqual(quantize_trv_write(23.4, 1.0), 23.0)

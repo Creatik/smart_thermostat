@@ -1,13 +1,12 @@
+"""Оркестрация теплового контура Smart Thermostat."""
 from __future__ import annotations
 
-import asyncio
 import logging
 import time
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Any, Optional, Tuple, Dict
 
-from homeassistant.const import ATTR_TEMPERATURE
 from homeassistant.helpers.event import (
     async_track_time_interval,
     async_call_later,
@@ -22,42 +21,25 @@ from .helpers import (
     round_step as _round_step,
     to_float as _to_float,
     normalize_entity_list as _normalize_entity_list,
-    is_truthy_state as _is_truthy_state,
-    saturated_offset_step as _saturated_offset_step,
-    commit_debounced_bool as _commit_debounced_bool,
     apply_soft_landing as _apply_soft_landing,
     valve_heat_demand as _valve_heat_demand,
     underheat_trv_floor as _underheat_trv_floor,
     overshoot_trv_ceiling as _overshoot_trv_ceiling,
     approach_trv_ceiling as _approach_trv_ceiling,
-    approach_offset_toward as _approach_offset_toward,
-    room_is_rising as _room_is_rising_helper,
-    local_is_rising as _local_is_rising_helper,
-    offset_write_within_budget as _offset_write_within_budget,
-    offset_deadband_trim_adjustment as _offset_deadband_trim_adjustment,
     trv_heat_flowing as _trv_heat_flowing,
     usable_trv_local as _usable_trv_local,
     local_is_stuck as _local_is_stuck,
-    trv_write_gate as _trv_write_gate,
-    trv_mode_mismatch as _trv_mode_mismatch,
-    quantize_trv_write as _quantize_trv_write,
     weather_suppressed as _weather_suppressed,
     weather_release_room_short as _weather_release_room_short,
     ttt_sample_mpd as _ttt_sample_mpd,
     blend_minutes_per_degree as _blend_minutes_per_degree,
     should_cold_start_jerk as _should_cold_start_jerk,
-    in_night_no_learn_window as _in_night_no_learn_window,
     arrival_slot_kind as _arrival_slot_kind,
     heating_rate_sample as _heating_rate_sample,
     ema_heating_rate as _ema_heating_rate,
-    schedule_target_step as _schedule_target_step,
-    schedule_desired_mode as _schedule_desired_mode,
-    parse_schedule_hhmm as _parse_schedule_hhmm,
-    state_means_home as _state_means_home,
     should_arrival_warmup as _should_arrival_warmup,
     window_regime_offset as _window_regime_offset,
     window_control_target as _window_control_target,
-    window_write_cooldown as _window_write_cooldown,
     valve_learning_blocked as _valve_learning_blocked,
     valve_ref_setpoint as _valve_ref_setpoint,
     heat_delivery_state as _heat_delivery_state,
@@ -65,13 +47,21 @@ from .helpers import (
 from .inputs import Inputs
 from .pid import PIDController
 from .feedforward import Feedforward
+from .learning import OffsetLearningMixin
+from .schedule import TargetScheduleMixin
+from .trv_radio import TrvRadioMixin
+from .window import WindowMixin
 
 LOGGER = logging.getLogger(__name__)
 
 CONF_HVAC_MODE = "hvac_mode"
 
 
-class SmartOffsetController:
+class SmartOffsetController(
+    TargetScheduleMixin, TrvRadioMixin, WindowMixin, OffsetLearningMixin
+):
+    """Состояние комнаты и порядок тика; прикладные части вынесены в mixin-модули."""
+
     def __init__(self, hass, entry, storage):
         self.hass = hass
         self.entry = entry
@@ -89,6 +79,7 @@ class SmartOffsetController:
         # runtime state
         self.last_set: Optional[float] = None
         self.last_change = 0.0
+        self._last_setpoint_resend_attempt = 0.0
         self.last_action = "init"
         self.last_error: Optional[float] = None
         self.last_target_trv: Optional[float] = None
@@ -541,360 +532,6 @@ class SmartOffsetController:
                     float(inp.t_room),
                 )
 
-    def _is_learn_frozen(self, now_mono: float) -> bool:
-        """Обучение заморожено: скачок цели вниз и/или ночь с открытыми окнами.
-
-        Ночью окна открыты 24/7 без датчиков — уличный холод не должен
-        разгонять offset (иначе к утру уставка «сломана»).
-        """
-        if (
-            self._learn_freeze_until is not None
-            and now_mono < self._learn_freeze_until
-        ):
-            return True
-        if bool(self.opt(CONF_NIGHT_OPEN_WINDOWS)):
-            try:
-                from homeassistant.util import dt as dt_util
-
-                now_local = dt_util.now()
-            except Exception:
-                from datetime import datetime as _dt
-
-                now_local = _dt.now().astimezone()
-            if _in_night_no_learn_window(
-                now_local,
-                self.opt(CONF_NIGHT_NO_LEARN_START) or DEFAULT_NIGHT_NO_LEARN_START,
-                self.opt(CONF_NIGHT_NO_LEARN_END) or DEFAULT_NIGHT_NO_LEARN_END,
-            ):
-                return True
-        return False
-
-    async def _maybe_handle_target_step(self, inp: Inputs) -> None:
-        """Реакция на скачок сырой цели расписания (эко ↔ комфорт).
-
-        Сравниваем ``t_target`` (room_target/пресет), не ``t_effective``:
-        эко occupancy и погода иначе дают ложные ±3°C → спам boost и
-        сброс learn_freeze.
-
-        Вверх (≥ +2°C) при недогреве: авто-boost (TRV=max) + подъём offset
-        так, чтобы после boost клапан не закрылся снова из‑за offset≈−6.
-
-        Вниз (≤ −2°C): заморозка обучения + снять boost — иначе эко-«перегрев»
-        и залипший TRV=max при цели 18.
-        """
-        cur = float(inp.t_target)
-        prev = self._prev_schedule_target
-        self._prev_schedule_target = cur
-        direction = _schedule_target_step(
-            prev, cur, threshold=float(TARGET_STEP_THRESHOLD)
-        )
-        if direction is None:
-            return
-
-        if direction == "down":
-            self._learn_freeze_until = (
-                inp.now_mono + float(LEARN_FREEZE_AFTER_TARGET_DROP_SEC)
-            )
-            self._pending_offset_delta = 0.0
-            if self.boost_active:
-                self._cancel_boost()
-            self.last_action = "learn_freeze"
-            LOGGER.info(
-                "Schedule step down %.1f→%.1f: freeze learning for %ds",
-                prev,
-                cur,
-                int(LEARN_FREEZE_AFTER_TARGET_DROP_SEC),
-            )
-            return
-
-        # Реальный скачок расписания вверх: снимаем заморозку
-        self._learn_freeze_until = None
-        # Для диагностики heat_delivery: grace-окно после step-up
-        # (батарея ещё разгоняется, «нет тепла» — ложная тревога)
-        self._step_up_mono = inp.now_mono
-        deadband = float(self.opt(CONF_DEADBAND) or DEFAULT_DEADBAND)
-        # Недогрев относительно контура (effective), пол offset — тоже
-        e = float(inp.t_effective) - float(inp.t_room)
-        if e <= deadband:
-            LOGGER.info(
-                "Schedule step up %.1f→%.1f: no warmup (error=%.2f, window=%s)",
-                prev,
-                cur,
-                e,
-                inp.window_open,
-            )
-            return
-
-        # 1) Offset-пол: TRV = t_effective+offset(+PID) ≥ room+margin
-        offset = _clamp(
-            self.storage.get_offset(self.entry.entry_id), MIN_OFFSET, MAX_OFFSET
-        )
-        floor_offset = _clamp(
-            (inp.t_room + TARGET_STEP_VALVE_MARGIN) - float(inp.t_effective),
-            MIN_OFFSET,
-            MAX_OFFSET,
-        )
-        if offset < floor_offset - 1e-9:
-            await self.storage.set_offset(
-                self.entry.entry_id, floor_offset, reason="target_step_warmup"
-            )
-            self._pending_offset_delta = 0.0
-            self._last_offset_update = inp.now_mono
-            LOGGER.warning(
-                "Schedule step up %.1f→%.1f: offset %.2f→%.2f (TRV≥room+%.1f)",
-                prev,
-                cur,
-                offset,
-                floor_offset,
-                TARGET_STEP_VALVE_MARGIN,
-            )
-
-        # 2) Авто-boost: сразу TRV=max и открыть клапан на TARGET_STEP_BOOST_SEC.
-        # Мёртвая голова (local −0.01 / unavailable) максимум не получает:
-        # пол offset уже поднят, активный контур откроет клапан, когда датчик оживёт.
-        if self._trv_radio_dead(inp.climate_entity):
-            LOGGER.info(
-                "Schedule step up %.1f→%.1f: boost пропущен, голова не отвечает",
-                prev,
-                cur,
-            )
-            return
-        if not self.boost_active:
-            self._schedule_boost = True
-            self.last_action = "target_step_warmup"
-            await self.start_boost(int(TARGET_STEP_BOOST_SEC), trigger=False)
-            LOGGER.warning(
-                "Schedule step up %.1f→%.1f: auto-boost %ds (room=%.1f, need +%.1f)",
-                prev,
-                cur,
-                int(TARGET_STEP_BOOST_SEC),
-                inp.t_room,
-                e,
-            )
-
-    # =========================
-    # ПРЕСЕТЫ (Comfort/Eco/Away/Sleep)
-    # =========================
-    def active_preset(self) -> Optional[str]:
-        """Активный пресет (None, если ручной режим 'none')."""
-        preset = self.storage.get_preset(self.entry.entry_id)
-        if preset and preset in PRESET_MODES and preset != PRESET_NONE:
-            return preset
-        return None
-
-    def active_target(self) -> float:
-        """Базовая цель: температура активного пресета или ручная уставка."""
-        preset = self.active_preset()
-        if preset:
-            option_key = PRESET_TEMP_OPTION.get(preset)
-            if option_key:
-                try:
-                    return float(self.opt(option_key))
-                except (ValueError, TypeError):
-                    pass
-        return float(self.opt(CONF_ROOM_TARGET))
-
-    def preset_target(self, preset: str) -> Optional[float]:
-        """Температура указанного пресета (или None)."""
-        option_key = PRESET_TEMP_OPTION.get(preset)
-        if not option_key:
-            return None
-        try:
-            return float(self.opt(option_key))
-        except (ValueError, TypeError):
-            return None
-
-    async def set_preset(self, preset: str) -> None:
-        """Переключить активный пресет (persisted в storage)."""
-        if preset not in PRESET_MODES:
-            LOGGER.warning("Некорректный пресет %r для %s", preset, self.entry.entry_id)
-            return
-        await self.storage.set_preset(self.entry.entry_id, preset)
-        self._reset_stability_tracking()
-        await self.trigger_once(force=True)
-        self._notify()
-
-    # -------------------------
-    # встроенное расписание (storage на entry_id, без entity_id семьи)
-    # -------------------------
-    def _schedule_cfg(self) -> dict:
-        return self.storage.get_schedule(self.entry.entry_id)
-
-    def _schedule_enabled(self) -> bool:
-        return bool(self._schedule_cfg().get("enabled"))
-
-    def _schedule_slot_hm(self, slot: str, fallback: str) -> str:
-        raw = self._schedule_cfg().get(slot)
-        return _parse_schedule_hhmm(raw if isinstance(raw, str) else None, fallback)
-
-    async def _migrate_schedule_from_legacy_helpers(self) -> None:
-        """Один раз перенести старые input_* (если были) в storage."""
-        if self.storage.has_schedule_config(self.entry.entry_id):
-            return
-        climate = self.entry.data.get(CONF_CLIMATE) or ""
-        prefix = SCHEDULE_HELPER_PREFIX_LEGACY.get(str(climate))
-        if not prefix:
-            return
-        bool_ent = f"input_boolean.{prefix}_schedule"
-        comfort_ent = f"input_datetime.{prefix}_comfort"
-        sleep_ent = f"input_datetime.{prefix}_sleep"
-        if (
-            self.hass.states.get(bool_ent) is None
-            and self.hass.states.get(comfort_ent) is None
-            and self.hass.states.get(sleep_ent) is None
-        ):
-            return
-        comfort_st = self.hass.states.get(comfort_ent)
-        sleep_st = self.hass.states.get(sleep_ent)
-        await self.storage.set_schedule(
-            self.entry.entry_id,
-            enabled=self.hass.states.is_state(bool_ent, "on"),
-            comfort=_parse_schedule_hhmm(
-                comfort_st.state if comfort_st else None, SCHEDULE_DEFAULT_COMFORT
-            ),
-            sleep=_parse_schedule_hhmm(
-                sleep_st.state if sleep_st else None, SCHEDULE_DEFAULT_SLEEP
-            ),
-        )
-        LOGGER.info(
-            "Schedule migrated from helpers %s_* → storage (%s)",
-            prefix,
-            self.entry.entry_id,
-        )
-
-    def _ensure_schedule_listeners(self) -> None:
-        """Слушаем presence: слоты теперь в storage, не в input_*."""
-        persons = _normalize_entity_list(self.opt(CONF_PRESENCE_ENTITY))
-        if self._schedule_helpers_unsub:
-            try:
-                self._schedule_helpers_unsub()
-            except Exception:
-                pass
-            self._schedule_helpers_unsub = None
-        if not persons:
-            return
-
-        async def _on_change(_event) -> None:
-            await self.trigger_once(force=True)
-
-        self._schedule_helpers_unsub = async_track_state_change_event(
-            self.hass, persons, _on_change
-        )
-
-    async def _schedule_poll(self, _now) -> None:
-        """Минутный опрос границ слотов (основной тик чаще 3–4 мин)."""
-        try:
-            changed = await self._maybe_apply_builtin_schedule()
-            if changed:
-                await self.trigger_once(force=True)
-        except Exception:
-            LOGGER.exception(
-                "schedule_poll failed for %s", self.entry.entry_id
-            )
-
-    async def _quiet_set_preset(self, preset: str) -> bool:
-        """Сменить пресет без повторного входа в тик."""
-        if preset not in PRESET_MODES:
-            return False
-        cur = self.active_preset() or PRESET_NONE
-        if cur == preset:
-            return False
-        await self.storage.set_preset(self.entry.entry_id, preset)
-        self._reset_stability_tracking()
-        return True
-
-    async def _quiet_set_room_target(self, temperature: float) -> bool:
-        """Как climate.set_temperature: цель + сброс пресета, без re-entrancy."""
-        try:
-            target = round(float(temperature), 1)
-        except (TypeError, ValueError):
-            return False
-        cur_preset = self.active_preset()
-        try:
-            cur_target = float(self.opt(CONF_ROOM_TARGET))
-        except (TypeError, ValueError):
-            cur_target = None
-        same_temp = cur_target is not None and abs(cur_target - target) < 0.05
-        if same_temp and not cur_preset:
-            return False
-        if cur_preset:
-            await self.storage.set_preset(self.entry.entry_id, PRESET_NONE)
-        if not same_temp:
-            new_options = dict(self.entry.options)
-            new_options[CONF_ROOM_TARGET] = target
-            self.hass.config_entries.async_update_entry(
-                self.entry, options=new_options
-            )
-        self._reset_stability_tracking()
-        return True
-
-    async def _maybe_apply_builtin_schedule(self) -> bool:
-        """Применить слоты comfort/sleep/eco из storage записи."""
-        try:
-            from homeassistant.util import dt as dt_util
-
-            now_local = dt_util.now()
-        except Exception:
-            now_local = datetime.now().astimezone()
-
-        persons = _normalize_entity_list(self.opt(CONF_PRESENCE_ENTITY))
-        away = False
-        if persons:
-            unsure = False
-            anyone_home = False
-            for ent in persons:
-                st = self.hass.states.get(ent)
-                if st is None or st.state in ("unknown", "unavailable", "none", ""):
-                    unsure = True
-                    continue
-                if _state_means_home(st.state):
-                    anyone_home = True
-            away = (not anyone_home) and (not unsure)
-
-        outdoor = self.ff.get_outdoor_temp() if self.ff is not None else None
-        mode = _schedule_desired_mode(
-            schedule_enabled=self._schedule_enabled(),
-            away=away,
-            now_hm=f"{now_local.hour:02d}:{now_local.minute:02d}",
-            comfort_hm=self._schedule_slot_hm(
-                "comfort", SCHEDULE_DEFAULT_COMFORT
-            ),
-            sleep_hm=self._schedule_slot_hm("sleep", SCHEDULE_DEFAULT_SLEEP),
-            month=int(now_local.month),
-            outdoor_temp=outdoor,
-            summer_months=SCHEDULE_SUMMER_MONTHS,
-            outdoor_max=SCHEDULE_SUMMER_OUTDOOR_MAX,
-        )
-        if mode is None:
-            self._last_schedule_mode = None
-            return False
-
-        changed = False
-        if mode == "eco":
-            changed = await self._quiet_set_preset(PRESET_ECO)
-        elif mode == "comfort":
-            comfort = float(
-                self.opt(CONF_PRESET_COMFORT_TEMP) or DEFAULT_PRESET_COMFORT_TEMP
-            )
-            changed = await self._quiet_set_room_target(comfort)
-        elif mode == "sleep":
-            sleep = float(
-                self.opt(CONF_PRESET_SLEEP_TEMP) or DEFAULT_PRESET_SLEEP_TEMP
-            )
-            changed = await self._quiet_set_room_target(sleep)
-
-        if changed:
-            LOGGER.info(
-                "ST schedule %s → %s (away=%s)",
-                self.entry.entry_id,
-                mode,
-                away,
-            )
-            self.last_action = "schedule_apply"
-            self._notify()
-        self._last_schedule_mode = mode
-        return changed
-
     # -------------------------
     # listeners / helpers
     # -------------------------
@@ -1072,299 +709,6 @@ class SmartOffsetController:
     def _reset_pid(self):
         """Сброс состояния PID (интеграл, производная, эталон)."""
         self.pid.reset()
-
-    def _ensure_window_listener(self, window_entities: Optional[list[str]]):
-        entities = tuple([e for e in _normalize_entity_list(window_entities) if e])
-        if entities == self._window_entities:
-            return
-
-        if self._unsub_window:
-            try:
-                self._unsub_window()
-            except Exception:
-                pass
-            finally:
-                self._unsub_window = None
-
-        self._window_entities = entities
-        if not entities:
-            return
-
-        async def _on_window_change(_event):
-            # Не коммитим сырой contact: дребезг не должен закрывать клапан.
-            changed = self._apply_window_commit(
-                self.hass.loop.time(), self._peek_room_temp()
-            )
-            self._arm_window_debounce()
-            if changed:
-                await self.trigger_once(force=True)
-                self._notify()
-
-        self._unsub_window = async_track_state_change_event(
-            self.hass, list(entities), _on_window_change
-        )
-
-    def _peek_room_temp(self) -> Optional[float]:
-        ents = getattr(self, "_sensor_entities_cache", None) or _normalize_entity_list(
-            self.entry.data.get(CONF_ROOM_SENSORS, [])
-        )
-        temps: list[float] = []
-        bad = ("unavailable", "unknown", "none", "", "uninitialized", "NaN")
-        for entity in ents:
-            st = self.hass.states.get(entity)
-            if st is None or st.state in bad:
-                continue
-            val = _to_float(st.state)
-            if val is not None:
-                temps.append(val)
-        if not temps:
-            return None
-        return sum(temps) / len(temps)
-
-    def _window_raw_open(self) -> bool:
-        for ent in self._window_entities:
-            st = self.hass.states.get(ent)
-            if st is None:
-                continue
-            if _is_truthy_state(st.state):
-                return True
-        return False
-
-    def _cancel_window_debounce(self) -> None:
-        unsub = self._window_debounce_unsub
-        self._window_debounce_unsub = None
-        if unsub is None:
-            return
-        try:
-            unsub()
-        except Exception:
-            pass
-
-    def _arm_window_debounce(self) -> None:
-        if self._window_pending_since is None:
-            self._cancel_window_debounce()
-            return
-        if self._window_debounce_unsub is not None:
-            return
-
-        async def _fire(_now):
-            self._window_debounce_unsub = None
-            changed = self._apply_window_commit(
-                self.hass.loop.time(), self._peek_room_temp()
-            )
-            if self._window_pending_since is not None:
-                self._arm_window_debounce()
-            if changed:
-                await self.trigger_once(force=True)
-                self._notify()
-
-        wait = (
-            WINDOW_OPEN_DEBOUNCE_SEC
-            if self._window_raw_open()
-            else WINDOW_CLOSE_DEBOUNCE_SEC
-        )
-        self._window_debounce_unsub = async_call_later(self.hass, float(wait), _fire)
-
-    def _apply_window_commit(
-        self, now: float, room: Optional[float] = None, *, allow_prime: bool = False
-    ) -> bool:
-        """Сырой contact → устойчивое window_is_open. True, если коммит сменился."""
-        raw = self._window_raw_open()
-        if not self._window_primed:
-            if not allow_prime:
-                return False
-            # Уже открытое окно после рестарта не ждёт debounce.
-            self._window_primed = True
-            self._window_pending_since = None
-            changed = raw != self.window_is_open
-            self.window_is_open = raw
-            self._window_open_since = now if raw else None
-            return changed
-
-        wait = WINDOW_OPEN_DEBOUNCE_SEC if raw else WINDOW_CLOSE_DEBOUNCE_SEC
-        committed, pending = _commit_debounced_bool(
-            raw,
-            self.window_is_open,
-            self._window_pending_since,
-            now,
-            wait,
-        )
-        self._window_pending_since = pending
-        if committed == self.window_is_open:
-            return False
-
-        if committed:
-            self.window_is_open = True
-            self._window_open_since = now
-            LOGGER.info("Window open (после debounce)")
-            return True
-
-        self.window_is_open = False
-        self._window_open_since = None
-        LOGGER.info("Window closed (после debounce)")
-        return True
-
-    def _trv_writes_last_hour(self, now: float) -> int:
-        cutoff = float(now) - 3600.0
-        self._trv_write_times = [t for t in self._trv_write_times if t >= cutoff]
-        return len(self._trv_write_times)
-
-    def _trv_radio_dead(self, entity_id: str) -> bool:
-        """Голова молчит / врёт (−0.01) — не долбить радио.
-
-        Yandex TRV: после зависания local=-0.01, state=OFF, а ST продолжал
-        слать уставки и добивал батарею/стек.
-        """
-        if self._local_stuck:
-            return True
-        state = self.hass.states.get(entity_id)
-        if state is None or state.state in ("unavailable", "unknown"):
-            return True
-        raw = None
-        for attr in ("current_temperature", "local_temperature"):
-            raw = _to_float((state.attributes or {}).get(attr))
-            if raw is not None:
-                break
-        if raw is None:
-            return False
-        return raw < float(LOCAL_TEMP_MIN) or raw > float(LOCAL_TEMP_MAX)
-
-    async def _set_trv_temperature(
-        self, entity_id: str, temp: float, *, urgency: str = "normal"
-    ) -> bool:
-        """Писать уставку на TRV с единым антиспамом.
-
-        urgency: ``normal`` | ``urgent`` (недогрев/boost) | ``forced`` (прокрутка)
-        | ``shutdown`` (одна команда минимума при выключении).
-        Не шлём, если на устройстве уже то же или оба числа у упора клапана;
-        urgent не чаще 10 мин; потолок команд/час на всех, кроме shutdown;
-        при −0.01/stuck — раз в час. Перед радио уставка квантуется до 1°.
-        """
-        now = self.hass.loop.time()
-        temp = _quantize_trv_write(
-            temp,
-            float(TRV_WRITE_QUANTUM),
-            ceil=urgency in ("urgent", "forced"),
-        )
-        state = self.hass.states.get(entity_id)
-        climate_state = None if state is None else state.state
-        # Гистерезис после квантования: гостиная 02.12 — расчёт дребезжал
-        # 22.4↔22.6, квант давал 22↔23 каждые ~20 мин (~40 команд/сутки).
-        # Мелкий шаг ВВЕРХ (< TRV_HYSTERESIS) к уже стоящему не пишем;
-        # накопится ≥1° — отправим. Не режем: forced/shutdown,
-        # mismatch-переотправку (force), шаг вниз (посадка/перелёт —
-        # инвариант 12) и подъём к полу недогрева (инвариант 11).
-        toward_floor = (
-            self.last_error is not None
-            and self.last_error > 0.0
-            and self.last_set is not None
-            and self._prev_room_temp is not None
-            and self.last_set
-            < float(self._prev_room_temp) + UNDERHEAT_TRV_MARGIN - 1e-9
-        )
-        if (
-            urgency in ("normal", "urgent")
-            and not self._force_next_control
-            and self.last_set is not None
-            and not toward_floor
-            and temp > self.last_set + 1e-9
-            and temp - self.last_set < float(TRV_HYSTERESIS) - 1e-9
-        ):
-            if self.last_action in (None, "", "init", "hold", "skipped_no_change"):
-                self.last_action = "skipped_no_change"
-            return False
-        cooldown = _window_write_cooldown(
-            float(self.opt(CONF_COOLDOWN_SEC) or DEFAULT_COOLDOWN_SEC),
-            self.window_is_open,
-            float(WINDOW_OPEN_WRITE_COOLDOWN_SEC),
-        )
-        reported = None
-        if state is not None:
-            reported = _to_float((state.attributes or {}).get("temperature"))
-            if reported is None:
-                reported = self.trv_reported_setpoint
-        gate = _trv_write_gate(
-            climate_state=climate_state,
-            last_set=self.last_set,
-            desired=temp,
-            now=now,
-            last_change=self.last_change,
-            cooldown_sec=cooldown,
-            local_stuck=self._trv_radio_dead(entity_id),
-            stuck_resend_sec=float(TRV_STUCK_RESEND_SEC),
-            urgency=urgency,
-            reported_setpoint=reported,
-            reported_eps=float(TRV_REPORTED_EPS),
-            urgent_min_sec=float(TRV_URGENT_MIN_SEC),
-            writes_last_hour=self._trv_writes_last_hour(now),
-            max_writes_per_hour=int(TRV_MAX_WRITES_PER_HOUR),
-            saturate_hi=float(self.opt(CONF_TRV_MAX) or DEFAULT_TRV_MAX),
-            saturate_margin=float(TRV_SATURATED_MARGIN),
-        )
-        if gate is not None:
-            # не затирать более говорящий last_action вызывающего пути
-            if self.last_action in (None, "", "init", "hold", "skipped_no_change"):
-                self.last_action = gate
-            return False
-
-        try:
-            await self.hass.services.async_call(
-                "climate",
-                "set_temperature",
-                {"entity_id": entity_id, ATTR_TEMPERATURE: temp},
-                blocking=False,
-            )
-            old_set = self.last_set
-            self.last_set = temp
-            self.last_change = now
-            self._trv_write_times.append(now)
-            if old_set is not None:
-                self._last_set_direction = (
-                    1 if temp > old_set else (-1 if temp < old_set else 0)
-                )
-                self._last_set_direction_time = now
-            self.change_count += 1
-            self._force_next_control = False
-            # персистим счётчик порциями по 10 (и при остановке): иначе после
-            # reload критерий здоровья «total_changes растёт медленно» не наблюдаем
-            if self.change_count % 10 == 0 and hasattr(
-                self.storage, "set_change_count"
-            ):
-                await self.storage.set_change_count(
-                    self.entry.entry_id, self.change_count
-                )
-            return True
-        except Exception as e:
-            LOGGER.error("Ошибка установки температуры на %s: %s", entity_id, e)
-            self.last_action = "set_failed"
-            return False
-
-    async def _set_trv_hvac_mode(
-        self, entity_id: str, mode: HVACMode | str, *, force: bool = False
-    ) -> bool:
-        mode_val = mode.value if isinstance(mode, HVACMode) else str(mode)
-
-        # force — переотправка по сверке режима: потерянная команда не
-        # должна запираться дедупом (гостиная 01–03.12, сутки в off).
-        if self.last_hvac_mode == mode_val and not force:
-            return False
-
-        try:
-            await self.hass.services.async_call(
-                "climate",
-                "set_hvac_mode",
-                {"entity_id": entity_id, "hvac_mode": mode_val},
-                blocking=False,
-            )
-            self.last_hvac_mode = mode_val
-            self._last_hvac_mode_sent = self.hass.loop.time()
-            return True
-        except Exception as e:
-            LOGGER.error(
-                "Ошибка установки hvac_mode=%s на %s: %s", mode_val, entity_id, e
-            )
-            self.last_action = "set_hvac_mode_failed"
-            return False
 
     # -------------------------
     # Активный опрос датчиков при старте
@@ -1705,337 +1049,6 @@ class SmartOffsetController:
 
         self._heat_episode = None
 
-    # -------------------------
-    # learning helpers (УЛУЧШЕННЫЕ)
-    # -------------------------
-    async def _handle_stable_learning(self, inp: Inputs, deadband: float):
-        enable_learning = bool(self.opt(CONF_ENABLE_LEARNING))
-        # ИСПРАВЛЕНО: заменено DEFAULT_NO_LEARN_SUMMER на безопасное значение
-        no_learn_summer = bool(
-            self.opt(CONF_NO_LEARN_SUMMER) or False
-        )
-
-        now_dt = datetime.now()
-        is_summer = no_learn_summer and 6 <= now_dt.month <= 8
-
-        # Открытое окно — отдельный offset (commit_window_regime), не пауза.
-        # Иначе при окне «большую часть жизни» hold-обучение никогда не идёт.
-        if (
-            not enable_learning
-            or is_summer
-            or self.last_set is None
-        ):
-            return
-
-        # ГВАРДЫ против самоусиления (раньше offset улетал в предел из-за их отсутствия):
-        # 1) комната реально у цели, а не перегрета
-        e_now = inp.t_effective - inp.t_room
-        if abs(e_now) > max(0.1, deadband * 0.5):
-            return
-        # 2) текущая уставка не прижата к пределам TRV (нерепрезентативна)
-        trv_min = float(self.opt(CONF_TRV_MIN) or DEFAULT_TRV_MIN)
-        trv_max = float(self.opt(CONF_TRV_MAX) or DEFAULT_TRV_MAX)
-        if abs(self.last_set - trv_min) < 0.01 or abs(self.last_set - trv_max) < 0.01:
-            return
-        # 3) уставка равна baseline (не завышена PID-коррекцией активной фазы)
-        offset_now = self.storage.get_offset(self.entry.entry_id)
-        step_min = float(self.opt(CONF_STEP_MIN) or DEFAULT_STEP_MIN)
-        if abs(self.last_set - (inp.t_effective + offset_now)) > step_min + 1e-9:
-            return
-
-        if self._stable_since is None or self._stable_target != inp.t_effective:
-            self._stable_since = inp.now_mono
-            self._stable_target = inp.t_effective
-            self._stable_last_set = self.last_set
-            return
-
-        if inp.now_mono - self._stable_since < self.stable_learn_seconds:
-            return
-
-        implied_offset = _clamp(self.last_set - inp.t_room, MIN_OFFSET, MAX_OFFSET)
-        current_offset = self.storage.get_offset(self.entry.entry_id)
-        min_offset_change = float(
-            self.opt(CONF_MIN_OFFSET_CHANGE) or DEFAULT_MIN_OFFSET_CHANGE
-        )
-
-        if abs(implied_offset - current_offset) <= self.offset_learn_threshold:
-            self._stuck_bias = 0.0
-            self._reset_stability_tracking()
-            return
-
-        new_offset = current_offset + self.stable_learn_alpha * (
-            implied_offset - current_offset
-        )
-        if abs(new_offset - current_offset) >= min_offset_change:
-            await self.storage.set_offset(
-                self.entry.entry_id, new_offset, reason="stable_learn"
-            )
-            self.last_action = "stable_learn"
-            self._last_offset_update = inp.now_mono
-            # offset изменён другим механизмом — накопленная дробная
-            # поправка активного обучения больше не актуальна
-            self._pending_offset_delta = 0.0
-
-        self._stuck_bias = 0.0
-        self._reset_stability_tracking()
-
-    async def _handle_offset_decay(self, now_mono: float, enable_learning: bool, inp: Optional[Inputs] = None):
-        """Распад смещения по времени И при избыточном смещении в мёртвой зоне"""
-        if not enable_learning:
-            return
-
-        # Первый вызов после старта — только задаём точку отсчёта. Раньше
-        # _last_offset_update инициализировался 0.0, days_since_update
-        # получался равен аптайму HA в днях, и сразу после рестарта
-        # срабатывал распад по времени при любом |offset| > threshold —
-        # пинг-понг с active_learning у предела (видно в истории гостиной:
-        # offset_decay_time → active_learning каждые сутки).
-        if self._last_offset_update is None:
-            self._last_offset_update = now_mono
-            return
-
-        current_offset = self.storage.get_offset(self.entry.entry_id)
-
-        # Сценарий 1: распад по времени (как было)
-        days_since_update = (now_mono - self._last_offset_update) / (24 * 3600)
-        if days_since_update > 1 and abs(current_offset) > self.offset_decay_threshold:
-            decay = self.offset_decay_rate * days_since_update
-            mult = max(0.0, 1.0 - decay)
-            proposed = current_offset * mult
-            new_offset = self._budgeted_offset(current_offset, proposed)
-            if new_offset is not None:
-                await self.storage.set_offset(
-                    self.entry.entry_id, new_offset, reason="offset_decay_time"
-                )
-                self._last_offset_update = now_mono
-                LOGGER.info(
-                    "Offset decay (time): days=%.1f offset=%.2f → %.2f",
-                    days_since_update,
-                    current_offset,
-                    new_offset,
-                )
-                return
-
-        # Сценарий 2: АГРЕССИВНЫЙ распад при избыточном смещении в мёртвой зоне
-        if inp is not None and abs(current_offset) > OFFSET_SATURATED_TRIGGER:
-            # t_effective — та же ошибка, что у active/hold (не сырой t_target)
-            e = inp.t_effective - inp.t_room
-            deadband = float(self.opt(CONF_DEADBAND) or DEFAULT_DEADBAND)
-
-            # Шаг к полу недогрева, не слепое ×0.92 в обе стороны:
-            # плюс не режем ниже room+margin−target, минус не поднимаем при жаре.
-            stepped = _saturated_offset_step(
-                current_offset,
-                e,
-                deadband,
-                saturated_trigger=OFFSET_SATURATED_TRIGGER,
-                underheat_margin=UNDERHEAT_TRV_MARGIN,
-                max_step=float(
-                    self.opt(CONF_MAX_OFFSET_STEP) or DEFAULT_MAX_OFFSET_STEP
-                ),
-            )
-            if stepped is not None:
-                new_offset = self._budgeted_offset(current_offset, stepped)
-                if new_offset is not None:
-                    await self.storage.set_offset(
-                        self.entry.entry_id, new_offset, reason="offset_decay_aggressive"
-                    )
-                    self._last_offset_update = now_mono
-                    # offset изменён другим механизмом — сбрасываем накопитель
-                    self._pending_offset_delta = 0.0
-                    LOGGER.warning(
-                        "AGGRESSIVE offset decay: error=%.2f°C, offset=%.2f → %.2f (deadband=%.2f)",
-                        e,
-                        current_offset,
-                        new_offset,
-                        deadband,
-                    )
-
-    async def _handle_offset_trim_deadband(self, inp: Inputs, deadband: float) -> None:
-        """Мягкая подрезка 2 < |offset| ≤ 3 в hold (раньше мёртвый код в active)."""
-        if not bool(self.opt(CONF_ENABLE_LEARNING)):
-            return
-        if self._is_learn_frozen(inp.now_mono):
-            return
-        e = inp.t_effective - inp.t_room
-        if abs(e) > deadband + 1e-9:
-            return
-
-        offset = _clamp(
-            self.storage.get_offset(self.entry.entry_id), MIN_OFFSET, MAX_OFFSET
-        )
-        adjustment = _offset_deadband_trim_adjustment(
-            offset,
-            e,
-            float(self._learn_rate_slow),
-            soft_trigger=OFFSET_TRIM_SOFT_TRIGGER,
-            saturated_trigger=OFFSET_SATURATED_TRIGGER,
-            trim_max=OFFSET_TRIM_MAX,
-        )
-        if adjustment == 0.0:
-            return
-
-        min_offset_change = float(
-            self.opt(CONF_MIN_OFFSET_CHANGE) or DEFAULT_MIN_OFFSET_CHANGE
-        )
-        max_offset_step = float(
-            self.opt(CONF_MAX_OFFSET_STEP) or DEFAULT_MAX_OFFSET_STEP
-        )
-        adjustment = _clamp(adjustment, -max_offset_step, max_offset_step)
-        self._pending_offset_delta = _clamp(
-            self._pending_offset_delta + adjustment,
-            -max_offset_step,
-            max_offset_step,
-        )
-        if abs(self._pending_offset_delta) < min_offset_change:
-            return
-
-        # Бюджет тика (инвариант 3): суммарный шаг offset за тик ≤ max_offset_step,
-        # даже когда писателей несколько (active_learning + approach_trim + этот
-        # trim). Излишек сверх бюджета отбрасываем: pending и так ограничен
-        # max_offset_step, а держать «хвост» на следующий тик значит копить шаг.
-        if self._tick_offset_snapshot is not None:
-            spent = abs(offset - float(self._tick_offset_snapshot))
-            budget = max(0.0, max_offset_step - spent)
-            if budget < min_offset_change - 1e-9:
-                return
-            self._pending_offset_delta = _clamp(
-                self._pending_offset_delta, -budget, budget
-            )
-            if abs(self._pending_offset_delta) < min_offset_change:
-                return
-
-        new_offset = _clamp(
-            offset + self._pending_offset_delta, MIN_OFFSET, MAX_OFFSET
-        )
-        applied = new_offset - offset
-        if abs(applied) < min_offset_change:
-            self._pending_offset_delta = 0.0
-            return
-
-        await self.storage.set_offset(
-            self.entry.entry_id, new_offset, reason="offset_trim"
-        )
-        self._last_offset_update = inp.now_mono
-        self._pending_offset_delta -= applied
-        self.last_action = "offset_trim"
-        LOGGER.info(
-            "Offset trim (deadband): error=%.2f offset=%.2f → %.2f",
-            e,
-            offset,
-            new_offset,
-        )
-
-    async def _apply_approach_offset(
-        self, inp: Inputs, room_rising: bool = False
-    ) -> None:
-        """При ранней посадке подтянуть offset к room+margin−target.
-
-        Уставка уже срезана потолком; без этого offset остаётся +2…+6
-        и следующий тик снова хочет TRV=26 (спальня 04.11).
-
-        Два гварда — не ослаблять:
-
-        1. **Evidence**: учим вниз только когда комната РЕАЛЬНО растёт при
-           срезанной уставке — значит добивает накопленное тепло и offset
-           честно велик. На падающей комнате (окно приоткрыто, мороз) trim
-           утопил бы offset и дал недогрев, а недогрев хуже перелёта:
-           там посадка режет только уставку, не обучение.
-        2. **Бюджет тика**: суммарно ≤ max_offset_step за тик вместе с
-           active_learning / deadband trim (инвариант 3), а не «каждый
-           писатель по max_offset_step».
-        """
-        if not bool(self.opt(CONF_ENABLE_LEARNING)):
-            return
-        if not room_rising:
-            return
-        if self._is_learn_frozen(inp.now_mono):
-            return
-        offset = _clamp(
-            self.storage.get_offset(self.entry.entry_id), MIN_OFFSET, MAX_OFFSET
-        )
-        max_step = float(self.opt(CONF_MAX_OFFSET_STEP) or DEFAULT_MAX_OFFSET_STEP)
-        min_change = float(
-            self.opt(CONF_MIN_OFFSET_CHANGE) or DEFAULT_MIN_OFFSET_CHANGE
-        )
-        if self._tick_offset_snapshot is not None:
-            spent = abs(offset - float(self._tick_offset_snapshot))
-            max_step = max(0.0, max_step - spent)
-        if max_step < min_change - 1e-9:
-            return
-        new_offset = _clamp(
-            _approach_offset_toward(
-                offset,
-                inp.t_room,
-                inp.t_effective,
-                trv_margin=UNDERHEAT_TRV_MARGIN,
-                max_step=max_step,
-                min_change=min_change,
-            ),
-            MIN_OFFSET,
-            MAX_OFFSET,
-        )
-        if abs(new_offset - offset) < min_change - 1e-9:
-            return
-        await self.storage.set_offset(
-            self.entry.entry_id, new_offset, reason="approach_trim"
-        )
-        self._last_offset_update = inp.now_mono
-        self._pending_offset_delta = 0.0
-        LOGGER.info(
-            "Approach trim: offset %.2f → %.2f (room=%.1f target=%.1f, комната растёт)",
-            offset,
-            new_offset,
-            inp.t_room,
-            inp.t_effective,
-        )
-
-    def _room_is_rising(self, inp: Inputs) -> bool:
-        """Комната реально растёт между тиками — evidence для ранней посадки.
-
-        Порог в °C/мин (``APPROACH_RISE_RATE_MIN``), а не в °C за тик: спальня
-        на подходе растёт ~0.04 °C за 4-минутный тик, а квант датчика 0.01 °C
-        на коротком интервале выглядел бы как «рост». ``heating_rate`` — EMA и
-        переживает часы покоя, поэтому предиктивной отсечке и approach_trim
-        нужен независимый факт роста именно сейчас.
-        """
-        return _room_is_rising_helper(
-            self._prev_room_temp,
-            self._prev_time,
-            inp.now_mono,
-            inp.t_room,
-            rate_min=APPROACH_RISE_RATE_MIN,
-            dt_min_lo=APPROACH_RISE_DT_MIN,
-        )
-
-    def _local_is_rising(self, inp: Inputs, t_local: Optional[float]) -> bool:
-        """Клапан сам теплеет. Рост комнаты при холодном local — не чугун."""
-        return _local_is_rising_helper(
-            self._prev_local_temp,
-            self._prev_time,
-            inp.now_mono,
-            t_local,
-            rate_min=APPROACH_RISE_RATE_MIN,
-            dt_min_lo=APPROACH_RISE_DT_MIN,
-        )
-
-    def _budgeted_offset(self, current: float, proposed: float) -> Optional[float]:
-        """Сжать запись offset до остатка max_offset_step в этом тике."""
-        max_step = float(self.opt(CONF_MAX_OFFSET_STEP) or DEFAULT_MAX_OFFSET_STEP)
-        min_change = float(
-            self.opt(CONF_MIN_OFFSET_CHANGE) or DEFAULT_MIN_OFFSET_CHANGE
-        )
-        spent = 0.0
-        if self._tick_offset_snapshot is not None:
-            spent = abs(float(current) - float(self._tick_offset_snapshot))
-        return _offset_write_within_budget(
-            current,
-            proposed,
-            spent=spent,
-            max_step=max_step,
-            min_change=min_change,
-        )
-
     def _is_likely_heating(self, t_room: float) -> bool:
         """TRV реально выше комнаты — иначе «нагрев» в логах при закрытом клапане."""
         for sp in (self.last_set, self.last_target_trv):
@@ -2280,20 +1293,7 @@ class SmartOffsetController:
             return
 
         # Пол offset: после рывка клапан не должен закрыться на старом −offset
-        offset = _clamp(
-            self.storage.get_offset(self.entry.entry_id), MIN_OFFSET, MAX_OFFSET
-        )
-        floor_offset = _clamp(
-            (inp.t_room + TARGET_STEP_VALVE_MARGIN) - float(inp.t_effective),
-            MIN_OFFSET,
-            MAX_OFFSET,
-        )
-        if offset < floor_offset - 1e-9:
-            await self.storage.set_offset(
-                self.entry.entry_id, floor_offset, reason="cold_start_jerk"
-            )
-            self._pending_offset_delta = 0.0
-            self._last_offset_update = inp.now_mono
+        await self._ensure_warmup_offset(inp, "cold_start_jerk")
 
         self._cold_start_boost = True
         self._last_cold_start_mono = inp.now_mono
@@ -2417,20 +1417,7 @@ class SmartOffsetController:
         ):
             return
         # Поднять offset-пол, чтобы после boost клапан не закрылся
-        offset = _clamp(
-            self.storage.get_offset(self.entry.entry_id), MIN_OFFSET, MAX_OFFSET
-        )
-        floor_offset = _clamp(
-            (inp.t_room + TARGET_STEP_VALVE_MARGIN) - float(inp.t_effective),
-            MIN_OFFSET,
-            MAX_OFFSET,
-        )
-        if offset < floor_offset - 1e-9:
-            await self.storage.set_offset(
-                self.entry.entry_id, floor_offset, reason="arrival_warmup"
-            )
-            self._pending_offset_delta = 0.0
-            self._last_offset_update = inp.now_mono
+        await self._ensure_warmup_offset(inp, "arrival_warmup")
         if self._trv_radio_dead(inp.climate_entity):
             LOGGER.info(
                 "Arrival warmup пропущен: голова не отвечает (room=%.1f, e=%.2f)",
@@ -3082,7 +2069,7 @@ class SmartOffsetController:
             await self._handle_offset_decay(inp.now_mono, enable_learning, inp)
 
     # -------------------------
-    # main tick (ПОЛНОСТЬЮ ПЕРЕПИСАННЫЙ С ЗАЩИТОЙ)
+    # main tick
     # -------------------------
     async def _tick(self, _):
         try:
@@ -3098,7 +2085,7 @@ class SmartOffsetController:
 
             inp = await self._read_inputs(now_mono)
             if not inp:
-                # КРИТИЧЕСКИ ВАЖНО: немедленно выйти из состояния "init" при недоступных сенсорах
+                # При недоступных сенсорах выйти из init и продолжить опрос.
                 if self.last_action == "init":
                     self.last_action = "waiting_sensors"
                     LOGGER.info(
@@ -3108,9 +2095,7 @@ class SmartOffsetController:
                     )
                     # Запускаем активный опрос датчиков
                     self._start_sensor_retry()
-                    # # Запускаем слушатель появления датчиков
-                    # self._ensure_sensor_listener()
-                
+
                 self._notify()
                 return
 
@@ -3148,76 +2133,7 @@ class SmartOffsetController:
                 # диагностика не должна ломать тик (инвариант 1)
                 self.heat_delivery = "unknown"
 
-            # Верификация уставки: фактическое значение на TRV vs last_set.
-            # Потерянную Zigbee-команду ловим, но не каждый тик и без
-            # last_set:=reported (иначе 25.5↔26 осцилляция на кванте шага).
-            self.trv_reported_setpoint = inp.trv_reported_setpoint
-            if (
-                inp.trv_reported_setpoint is not None
-                and self.last_set is not None
-                and abs(inp.trv_reported_setpoint - self.last_set) > 0.5
-            ):
-                self.trv_setpoint_sync = "mismatch"
-                cooldown = _window_write_cooldown(
-                    float(self.opt(CONF_COOLDOWN_SEC) or DEFAULT_COOLDOWN_SEC),
-                    self.window_is_open,
-                    float(WINDOW_OPEN_WRITE_COOLDOWN_SEC),
-                )
-                cooldown = max(cooldown, float(TRV_MISMATCH_RESEND_SEC))
-                if self._local_stuck:
-                    cooldown = max(cooldown, float(TRV_STUCK_RESEND_SEC))
-                elapsed = now_mono - float(self.last_change or 0.0)
-                if elapsed >= cooldown or self.last_change <= 0.0:
-                    LOGGER.warning(
-                        "TRV %s: уставка на устройстве %.1f ≠ last_set %.1f — "
-                        "переотправка (через %.0fs)",
-                        inp.climate_entity,
-                        inp.trv_reported_setpoint,
-                        self.last_set,
-                        elapsed,
-                    )
-                    self._force_next_control = True
-            elif inp.trv_reported_setpoint is not None:
-                self.trv_setpoint_sync = "ok"
-
-            # Верификация режима: живой state устройства vs командуемый heat.
-            # Гостиная 01–03.12: голова в system_mode=off, HA-снимок устарел,
-            # единственный set_hvac_mode(heat) потерялся — дедуп молчал сутки.
-            # Переотправка с backoff (не каждый тик), мёртвая голова — раз в час.
-            if inp.hvac_mode == HVACMode.HEAT.value:
-                reported_mode = (
-                    None
-                    if inp.climate_state is None
-                    else str(inp.climate_state.state).lower()
-                )
-                if reported_mode in (None, "unknown", "unavailable"):
-                    self.trv_mode_sync = "unknown"
-                elif reported_mode == HVACMode.HEAT.value:
-                    self.trv_mode_sync = "ok"
-                else:
-                    self.trv_mode_sync = "mismatch"
-                    if _trv_mode_mismatch(
-                        reported_mode,
-                        HVACMode.HEAT.value,
-                        now=now_mono,
-                        last_sent=self._last_hvac_mode_sent,
-                        resend_sec=_window_write_cooldown(
-                            float(TRV_MODE_MISMATCH_RESEND_SEC),
-                            self.window_is_open,
-                            float(WINDOW_OPEN_WRITE_COOLDOWN_SEC),
-                        ),
-                        radio_dead=self._trv_radio_dead(inp.climate_entity),
-                        stuck_resend_sec=float(TRV_STUCK_RESEND_SEC),
-                    ):
-                        LOGGER.warning(
-                            "TRV %s: режим на устройстве '%s' ≠ heat — "
-                            "переотправка set_hvac_mode",
-                            inp.climate_entity,
-                            reported_mode,
-                        )
-                        await self._set_trv_hvac_mode(
-                            inp.climate_entity, HVACMode.HEAT, force=True
-                        )
+            await self._sync_trv(inp)
 
             # Valve exercise (обслуживание клапана)
             exercise_days = int(self.opt(CONF_VALVE_EXERCISE_DAYS) or 0)
@@ -3280,7 +2196,7 @@ class SmartOffsetController:
 
             deadband = float(self.opt(CONF_DEADBAND) or DEFAULT_DEADBAND)
             
-            # 🔴 КРИТИЧЕСКАЯ ЗАЩИТА: не входить в удержание если ошибка > deadband
+            # Deadband hold только при |e| ≤ deadband.
             if abs(e) > deadband:
                 # Пропускаем мёртвую зону — нужен активный контроль
                 await self._handle_active_control(inp)
