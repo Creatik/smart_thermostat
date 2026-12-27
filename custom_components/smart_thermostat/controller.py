@@ -171,6 +171,7 @@ class SmartOffsetController(
         # Диагностика «источник не даёт тепло» (карта улучшений P0):
         # flowing / absent / unknown — виден в сенсоре heat_delivery
         self.heat_delivery = "unknown"
+        self._last_heat_flowing: bool = False
         self._valve_open_since: Optional[float] = None
         self._heat_local_prev: Optional[float] = None
         self._heat_local_prev_mono: Optional[float] = None
@@ -455,6 +456,7 @@ class SmartOffsetController(
         """
         t_local = self._read_trv_local_temp(inp.climate_entity)
         if t_local is None or inp.t_room is None:
+            self._last_heat_flowing = False
             self._valve_open_since = None
             self.heat_delivery = "unknown"
             return
@@ -462,6 +464,7 @@ class SmartOffsetController(
             e = float(inp.t_effective) - float(inp.t_room)
             local = float(t_local)
         except (TypeError, ValueError):
+            self._last_heat_flowing = False
             self.heat_delivery = "unknown"
             return
 
@@ -503,15 +506,17 @@ class SmartOffsetController(
             if self._step_up_mono is not None
             else None
         )
+        heat_flowing = _trv_heat_flowing(
+            inp.t_room, local, margin=HEAT_FLOW_LOCAL_MARGIN
+        )
+        self._last_heat_flowing = bool(heat_flowing)
         state = _heat_delivery_state(
             valve_open_sec=(
                 inp.now_mono - self._valve_open_since
                 if self._valve_open_since is not None
                 else None
             ),
-            heat_flowing=_trv_heat_flowing(
-                inp.t_room, local, margin=HEAT_FLOW_LOCAL_MARGIN
-            ),
+            heat_flowing=heat_flowing,
             boosting=self.boost_active,
             local_rising=local_rising,
             since_step_up_sec=since_step,
@@ -1007,18 +1012,36 @@ class SmartOffsetController(
             return
         if self._heat_episode is not None:
             return
+        # Не начинаем TTT-эпизод, пока радиатор холодный (карта P1: котёл не
+        # даёт тепло 30–60 мин порождал ложный mpd, завышенный в разы).
+        if not getattr(self, "_last_heat_flowing", False):
+            return
         self._heat_episode = {
             "t0": now_mono,
             "room0": t_room,
             "target0": t_target,
             "e0": e,
             "max_room": t_room,
+            "flow_sec": 0.0,
+            "last_ts": now_mono,
         }
 
-    def _update_heat_episode(self, t_room: float):
-        if self._heat_episode is None:
+    def _update_heat_episode(self, t_room: float, now_mono: float | None = None):
+        ep = self._heat_episode
+        if ep is None:
             return
-        self._heat_episode["max_room"] = max(self._heat_episode["max_room"], t_room)
+        ep["max_room"] = max(ep["max_room"], t_room)
+        last_ts = ep.get("last_ts")
+        if now_mono is not None and last_ts is not None:
+            dt = now_mono - last_ts
+            # Время эпизода идёт только по минутам подтверждённого потока тепла.
+            if (
+                getattr(self, "_last_heat_flowing", False)
+                and not self.window_is_open
+                and 0 < dt <= 1800.0
+            ):
+                ep["flow_sec"] = float(ep.get("flow_sec", 0.0)) + dt
+            ep["last_ts"] = now_mono
 
     async def _maybe_finish_heat_episode(
         self, now_mono: float, t_room: float, t_target: float, deadband: float
@@ -1028,12 +1051,11 @@ class SmartOffsetController(
         if t_room + deadband < t_target:
             return
 
-        t0 = self._heat_episode["t0"]
         e0 = max(0.1, self._heat_episode["e0"])
         rise = float(self._heat_episode.get("max_room", t_room)) - float(
             self._heat_episode.get("room0", t_room)
         )
-        minutes = (now_mono - t0) / 60.0
+        minutes = float(self._heat_episode.get("flow_sec", 0.0)) / 60.0
         # Короткий эпизод у мёртвой зоны не учим: пол 0.1° и clamp в 2 мин/°
         # вытеснили живой темп детской (08.11, mpd 40 → 2).
         mpd = _ttt_sample_mpd(
@@ -1080,7 +1102,7 @@ class SmartOffsetController(
             )
 
         LOGGER.info(
-            "TTT learn: minutes=%.1f rise=%.2f e0=%.2f => mpd=%.1f, ema_mpd=%.1f, hr=%.4f",
+            "TTT learn (flow-confirmed): minutes=%.1f rise=%.2f e0=%.2f => mpd=%.1f, ema_mpd=%.1f, hr=%.4f",
             minutes,
             rise,
             e0,
@@ -1134,6 +1156,7 @@ class SmartOffsetController(
                 self._minutes_per_degree,
                 self._heating_rate,
                 mpd_min=TTT_MPD_MIN,
+                max_ratio=float(MPD_RATE_BLEND_MAX_RATIO),
             )
             if blended is not None:
                 self._minutes_per_degree = blended
@@ -1704,7 +1727,7 @@ class SmartOffsetController(
 
         # TTT learning episode
         self._maybe_start_heat_episode(inp.now_mono, t_room, t_target, deadband)
-        self._update_heat_episode(t_room)
+        self._update_heat_episode(t_room, inp.now_mono)
         await self._maybe_finish_heat_episode(inp.now_mono, t_room, t_target, deadband)
 
         offset = _clamp(
@@ -2080,6 +2103,7 @@ class SmartOffsetController(
             and not self.window_is_open
             and not self.boost_active
             and self._is_likely_heating(t_room)
+            and getattr(self, "_last_heat_flowing", False)
         ):
             await self._update_heating_rate(t_room, inp.now_mono, heating_alpha)
 

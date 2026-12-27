@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.0] - 2026-12-27
+
+### Fixed
+- Подписи «Последнего действия» в Активности: код `no_change` (и другие коды гейта) больше не падает в `unknown` / «Неизвестно». Человеческие подписи для `cooldown` («Пауза между записями»), `already_on_device`, `rate_limited`, `anti_chatter`, `trv_stuck_backoff`, добавлен перевод `heat_source_absent`; запасной `unknown` назван «Ожидание (без действия)», у `heat_delivery` — «Оценка пока не ведётся» (внутренние ключи состояний не менялись).
+- Память `minutes_per_degree` больше не перетягивается коротким всплеском темпа, если `1/heating_rate` расходится с ней больше чем в 2 раза (`MPD_RATE_BLEND_MAX_RATIO`), и темп нагрева обновляется только при реальном потоке тепла.
+
+### Added
+- Асимметричное присутствие (`PRESENCE_AWAY_HOLD_SEC = 1200`, чистый хелпер `presence_away_hold_update`): переход в эко/away и для `eco_delta`, и для встроенного расписания — только после 20 мин непрерывного «никого нет» без `unknown` трекеров. Моргание GPS `person.*` (в логах 27.12 было 3 смены за 69 с) не сбивает цель на 3 °C. Возврат в `home` — мгновенный, старый `learn_freeze`/прогрев после скачка цели вверх работают штатно. Таймер `away_since` сохраняется в storage и переживает рестарт.
+- TTT-эпизоды начинаются только при подтверждённом потоке тепла (`local ≥ room + margin`), и их длительность считает только минуты с подтверждённым потоком — простои «котёл не даёт тепло» не завышают `mpd`.
+
 ## [2.5.1] - 2026-12-27
 
 ### Fixed

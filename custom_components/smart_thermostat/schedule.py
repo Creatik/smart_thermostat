@@ -13,7 +13,6 @@ from .helpers import (
     occupancy_state_changed as _occupancy_state_changed,
     parse_schedule_hhmm as _parse_schedule_hhmm,
     schedule_desired_mode as _schedule_desired_mode,
-    state_means_home as _state_means_home,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -188,18 +187,11 @@ class TargetScheduleMixin:
             now_local = datetime.now().astimezone()
 
         persons = _normalize_entity_list(self.opt(CONF_PRESENCE_ENTITY))
-        away = False
-        if persons:
-            unsure = False
-            anyone_home = False
-            for ent in persons:
-                st = self.hass.states.get(ent)
-                if st is None or st.state in ("unknown", "unavailable", "none", ""):
-                    unsure = True
-                    continue
-                if _state_means_home(st.state):
-                    anyone_home = True
-            away = (not anyone_home) and (not unsure)
+        away = (
+            bool(self.ff.away_confirmed())
+            if (persons and self.ff is not None)
+            else False
+        )
 
         outdoor = self.ff.get_outdoor_temp() if self.ff is not None else None
         mode = _schedule_desired_mode(

@@ -1237,10 +1237,13 @@ def blend_minutes_per_degree(
     mpd_min: float = 8.0,
     mpd_max: float = 120.0,
     weight: float = 0.15,
+    max_ratio: float = 0.0,
 ) -> float | None:
     """Подтянуть память мин/°C к 1/rate.
 
     Если в памяти уже выброс (ниже пола), не усредняем с ним — берём темп.
+    ``max_ratio`` > 0 отсекает разрыв sample/current сверх отношения (напр. 2):
+    короткий всплеск темпа не ломает память полного прогрева комнаты.
     """
     try:
         rate = float(heating_rate)
@@ -1252,8 +1255,51 @@ def blend_minutes_per_degree(
         return None
     if cur < float(mpd_min):
         return sample
+    if max_ratio and float(max_ratio) > 1.0:
+        hi = float(max_ratio)
+        lo = 1.0 / hi
+        ratio = sample / cur if cur > 0 else hi + 1.0
+        if ratio < lo - 1e-9 or ratio > hi + 1e-9:
+            return None
     w = clamp(float(weight), 0.0, 1.0)
     return w * sample + (1.0 - w) * cur
+
+
+def presence_away_hold_update(
+    raw_home: bool,
+    unsure: bool,
+    away_since: float | None,
+    now_ts: float,
+    *,
+    hold_sec: float,
+) -> tuple[bool, float | None, bool]:
+    """Состояние асимметричного присутствия: (эффективно_дома, away_since, уход_подтверждён).
+
+    - Кто-то дома: таймер ухода сбрасывается сразу, дом = True.
+    - Датчик присутствия `unknown`/`unavailable` (unsure): уход НЕ подтверждаем,
+      идущий таймер не стираем, но дом держим = True (не мёрзнем по молчащему GPS).
+    - Никого нет дома: таймер стартует сейчас (или продолжает с `away_since`);
+      до истечения hold_sec дом ещё True — моргание трекера на 40 с не даёт эко.
+    """
+    now_f = float(now_ts)
+    try:
+        since = None if away_since is None else float(away_since)
+    except (TypeError, ValueError):
+        since = None
+    hold = max(0.0, float(hold_sec))
+
+    if raw_home:
+        return True, None, False
+    if unsure:
+        # Консервативно по теплу: по неизвестному трекеру в эко не уходим,
+        # но начатый таймер сохраняем для продолжения при возврате данных.
+        return True, since, False
+
+    if since is None or since > now_f:
+        since = now_f
+    elapsed = now_f - since
+    confirmed = elapsed >= hold - 1e-9
+    return (not confirmed), since, confirmed
 
 
 def trv_heat_flowing(

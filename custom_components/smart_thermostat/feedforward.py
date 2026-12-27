@@ -1,6 +1,7 @@
 """Feedforward: occupancy, выученный предпрогрев, опциональные часы, погода."""
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any, Callable, Optional
 
@@ -39,6 +40,7 @@ from .const import (
     DEFAULT_WEATHER_BASE_TEMP,
     DEFAULT_WEATHER_MAX_COMP,
     LEARNED_PREHEAT_MIN_SAMPLES,
+    PRESENCE_AWAY_HOLD_SEC,
 )
 from .helpers import (
     active_preheat_slot,
@@ -47,12 +49,16 @@ from .helpers import (
     merge_occupancy,
     normalize_entity_list,
     predict_arrival_minutes,
+    presence_away_hold_update as _presence_away_hold_update,
     state_means_activity,
     state_means_home,
     to_float,
 )
 
+LOGGER = logging.getLogger(__name__)
+
 _WORKDAY_STATES = ("on", "true", "1", "workday", "home")
+_BAD_PERSON_STATES = ("unknown", "unavailable", "none", "")
 
 
 class Feedforward:
@@ -70,6 +76,12 @@ class Feedforward:
         self.storage = storage
         self.entry_id = entry_id
         self._activity_hold_until: float = 0.0
+        self._away_since: float | None = None
+        if storage is not None and entry_id and hasattr(storage, "get_occupancy_away_since"):
+            try:
+                self._away_since = storage.get_occupancy_away_since(entry_id)
+            except Exception:
+                self._away_since = None
 
     def _opt_or(self, key: str, default: Any) -> Any:
         val = self._opt(key)
@@ -95,6 +107,60 @@ class Feedforward:
                 return True
         return False
 
+    def _persist_away_since(self) -> None:
+        """Фоновое сохранение старта «никого нет» (только на переходах таймера)."""
+        if self.storage is None or not self.entry_id:
+            return
+        if not hasattr(self.storage, "set_occupancy_away_since"):
+            return
+        coro = None
+        try:
+            coro = self.storage.set_occupancy_away_since(self.entry_id, self._away_since)
+            if hasattr(self.hass, "async_create_task"):
+                self.hass.async_create_task(coro)
+            else:
+                coro.close()
+        except Exception as exc:
+            if coro is not None and hasattr(coro, "close"):
+                coro.close()
+            LOGGER.debug("Away timer persist skipped: %s", exc)
+
+    def _person_hold_state(self, now_ts: float | None = None) -> tuple[bool | None, bool]:
+        """(эффективно_дома_или_None, уход_подтверждён) по общему таймеру ухода.
+
+        Единая точка для eco_delta и для away-режима расписания: оба видят
+        один и тот же подтверждённый статус, без двух разных правил.
+        """
+        persons = self._person_entities()
+        if not persons:
+            return None, False
+        now = time.time() if now_ts is None else float(now_ts)
+        raw_home = False
+        unsure = False
+        for ent in persons:
+            st = self.hass.states.get(ent)
+            if st is None or str(st.state).strip().lower() in _BAD_PERSON_STATES:
+                unsure = True
+                continue
+            if state_means_home(st.state):
+                raw_home = True
+
+        eff_home, since, confirmed = _presence_away_hold_update(
+            raw_home,
+            unsure,
+            self._away_since,
+            now,
+            hold_sec=float(PRESENCE_AWAY_HOLD_SEC),
+        )
+        if since != self._away_since:
+            self._away_since = since
+            self._persist_away_since()
+        return eff_home, confirmed
+
+    def away_confirmed(self) -> bool:
+        """Подтверждённый уход для расписания (после hold и без unknown-трекеров)."""
+        return bool(self._person_hold_state()[1])
+
     def is_present(self) -> bool:
         persons = self._person_entities()
         activities = self._activity_entities()
@@ -105,8 +171,9 @@ class Feedforward:
             )
             self._activity_hold_until = time.time() + max(0, hold_min) * 60.0
         hold_active = time.time() < self._activity_hold_until
+        eff_person_home = self._person_hold_state()[0] if persons else None
         return merge_occupancy(
-            person_home=self.any_person_home() if persons else None,
+            person_home=eff_person_home,
             activity_on=activity_on,
             activity_hold_active=hold_active,
             has_person_sensors=bool(persons),

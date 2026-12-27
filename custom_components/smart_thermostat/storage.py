@@ -678,6 +678,24 @@ class OffsetStorage:
             entry_data["change_count"] = int(count)
         await self.async_save()
 
+    def get_occupancy_away_since(self, entry_id: str) -> Optional[float]:
+        """Метка epoch начала текущего «никого нет дома» (для hold присутствия)."""
+        val = self._data.get(entry_id, {}).get("occupancy_away_since")
+        try:
+            return float(val) if val is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    async def set_occupancy_away_since(
+        self, entry_id: str, ts: Optional[float]
+    ) -> None:
+        async with self._lock:
+            entry_data = self._data.setdefault(entry_id, {})
+            entry_data["occupancy_away_since"] = (
+                None if ts is None else float(ts)
+            )
+        await self.async_save()
+
     def get_radio_snapshot(self, entry_id: str) -> Dict[str, Any]:
         """Радиосостояние для восстановления после рестарта/перезагрузки записи."""
         raw = self._data.get(entry_id, {})
