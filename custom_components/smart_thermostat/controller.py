@@ -2191,6 +2191,9 @@ class SmartOffsetController(
                     inp.t_room,
                 )
 
+            # Свежая этикетка тика: иначе отклонённая попытка наследует вчерашний
+            # set_temperature / heat_source_absent и рисует в истории ложные записи.
+            self.last_action = "hold"
             e = inp.t_effective - inp.t_room
             self.last_error = round(e, 3)
 

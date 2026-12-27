@@ -344,8 +344,7 @@ class TrvRadioMixin:
             and temp > self.last_set + 1e-9
             and temp - self.last_set < float(TRV_HYSTERESIS) - 1e-9
         ):
-            if self.last_action in (None, "", "init", "hold", "skipped_no_change"):
-                self.last_action = "skipped_no_change"
+            self.last_action = "skipped_no_change"
             return False
         cooldown = _window_write_cooldown(
             float(self.opt(CONF_COOLDOWN_SEC) or DEFAULT_COOLDOWN_SEC),
@@ -381,10 +380,8 @@ class TrvRadioMixin:
             shutdown_repeat_sec=float(TRV_SHUTDOWN_REPEAT_SEC),
         )
         if gate is not None:
-            if gate == "radio_quarantine" or self.last_action in (
-                None, "", "init", "hold", "skipped_no_change"
-            ):
-                self.last_action = gate
+            # Запись НЕ ушла — старая этикетка (set_temperature и т.п.) врёт.
+            self.last_action = gate
             return False
 
         try:

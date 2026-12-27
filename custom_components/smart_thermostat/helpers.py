@@ -838,6 +838,22 @@ def sensor_became_available(old_state: str | None, new_state: str | None) -> boo
     return old_state in bad
 
 
+def occupancy_state_changed(
+    old_state: str | None, new_state: str | None
+) -> bool:
+    """Реальная смена присутствия (home ↔ not_home), а не дрейф GPS-атрибутов.
+
+    person.* шлёт state_changed при обновлении latitude/accuracy без смены state.
+    """
+    if old_state is None or new_state is None:
+        return False
+    o = str(old_state).strip()
+    n = str(new_state).strip()
+    if not n or o == n:
+        return False
+    return True
+
+
 def aggregate_room_temperature(
     temps: list[float] | tuple[float, ...],
     *,

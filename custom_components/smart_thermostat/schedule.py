@@ -10,6 +10,7 @@ from homeassistant.helpers.event import async_track_state_change_event
 from .const import *
 from .helpers import (
     normalize_entity_list as _normalize_entity_list,
+    occupancy_state_changed as _occupancy_state_changed,
     parse_schedule_hhmm as _parse_schedule_hhmm,
     schedule_desired_mode as _schedule_desired_mode,
     state_means_home as _state_means_home,
@@ -117,8 +118,16 @@ class TargetScheduleMixin:
         if not persons:
             return
 
-        async def _on_change(_event) -> None:
-            await self.trigger_once(force=True)
+        async def _on_change(event) -> None:
+            old_st = event.data.get("old_state")
+            new_st = event.data.get("new_state")
+            old_val = old_st.state if old_st is not None else None
+            new_val = new_st.state if new_st is not None else None
+            if not _occupancy_state_changed(old_val, new_val):
+                return
+            # Без force=True: смена дом/не дома читается в обычном контуре,
+            # anti-hysteresis/anti-chatter должны продолжать работать.
+            await self.trigger_once(force=False)
 
         self._schedule_helpers_unsub = async_track_state_change_event(
             self.hass, persons, _on_change

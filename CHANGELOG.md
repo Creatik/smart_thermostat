@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.1] - 2026-12-27
+
+### Fixed
+- Слушатель `presence_entity` (`schedule.py`) больше не вызывает `trigger_once(force=True)` на каждое обновление атрибутов GPS `person.*` — тик только при реальной смене `state` и без `force` (по фактам 8 ч прогона v2.5.0: 57 тиков/ч вместо 15/ч при полном контроле радио).
+- Честный `last_action` в истории тиков: сброс в начале тика, код отказа гейта и hysteresis выставляются всегда при неуспешной записи — старая этикетка `set_temperature` больше не рисует ложные записи (у детской было 21 метка `set_temperature` на 6 реальных команд).
+- `storage.set_offset` синхронизирует активный припаркованный слот `offset_open`/`offset_closed` — штатный `reset_offset` не оставляет старое смещение в паркинге окна.
+
 ## [2.5.0] - 2026-12-27
 
 ### Fixed

@@ -185,6 +185,12 @@ class OffsetStorage:
             entry_data = self._data.setdefault(entry_id, {})
             old_offset = entry_data.get("offset", 0.0)
             entry_data["offset"] = float(offset)
+            # Синхронизируем слот текущего режима окна: иначе reset_offset в
+            # закрытом режиме обнулял live, но при следующем окне возвращал
+            # старый offset_closed (спальня 27.12: +6 из припаркованного слота).
+            regime = entry_data.get("window_offset_regime")
+            if regime in ("open", "closed"):
+                entry_data[f"offset_{regime}"] = float(offset)
             entry_data["last_offset_change"] = self.hass.loop.time()
             entry_data["last_offset_value"] = float(old_offset)
             
