@@ -830,6 +830,134 @@ def trv_mode_mismatch(
     return True
 
 
+def sensor_became_available(old_state: str | None, new_state: str | None) -> bool:
+    """Датчик вернулся к жизни: раньше данных не было, теперь валидное число."""
+    bad = (None, "", "unavailable", "unknown", "none", "uninitialized", "NaN")
+    if new_state in bad or to_float(new_state) is None:
+        return False
+    return old_state in bad
+
+
+def aggregate_room_temperature(
+    temps: list[float] | tuple[float, ...],
+    *,
+    spread_max: float = 1.0,
+) -> float | None:
+    """Температура комнаты для контура: среднее, либо холодный край при разъезде.
+
+    Гостиная 27.12: датчики гостиной 23.1 и кухни 24.1 давали среднее 23.6 —
+    контур закрывал гостиный радиатор по теплу соседней кухни. Если датчики
+    разошлись на spread_max и больше, опираемся на более холодный (недогрев
+    хуже лёгкого перегрева); на близких показаниях — среднее.
+    """
+    vals = []
+    for t in temps or ():
+        try:
+            v = float(t)
+        except (TypeError, ValueError):
+            continue
+        if v == v:
+            vals.append(v)
+    if not vals:
+        return None
+    if len(vals) >= 2 and (max(vals) - min(vals)) >= float(spread_max) - 1e-9:
+        return min(vals)
+    return sum(vals) / len(vals)
+
+
+def cap_open_plateau_setpoint(
+    desired: float,
+    current_set: float | None,
+    t_local: float | None,
+    *,
+    travel_margin: float = 2.0,
+    floor_trv: float | None = None,
+) -> float:
+    """Не поднимать уставку выше текущей, если клапан уже на полном открытии.
+
+    При ``current_set ≥ local + travel_margin`` ход клапана уже максимален:
+    дополнительные градусы сверху не дают тепла, но порождают записи и ход штока.
+    Если local подрос и current_set больше не гарантирует полного хода — не режем.
+    Никогда не снижает desired ниже floor_trv (пол недогрева).
+    """
+    try:
+        want = float(desired)
+    except (TypeError, ValueError):
+        return desired
+    try:
+        if current_set is None or t_local is None:
+            return want
+        cur = float(current_set)
+        loc = float(t_local)
+    except (TypeError, ValueError):
+        return want
+    if cur + 1e-9 < loc + float(travel_margin):
+        return want
+    if want <= cur + 1e-9:
+        return want
+    capped = cur
+    if floor_trv is not None and capped < float(floor_trv):
+        capped = float(floor_trv)
+    return min(want, capped)
+
+
+def quantized_hysteretic_step(
+    raw: float,
+    current: float | None,
+    *,
+    quantum: float = 0.5,
+    hysteresis: float = 0.15,
+    low: float = 0.0,
+    high: float = 2.0,
+) -> float:
+    """Шаговое значение (напр. погодная надбавка) со схемой Шмитта.
+
+    Вверх переходим на ступень current+quantum только когда raw перешагнул
+    середину следующей ступени плюс гистерезис — дрожание датчика у границы
+    не переключает ступень туда-сюда.
+    """
+    try:
+        q = abs(float(quantum))
+        h = max(0.0, float(hysteresis))
+        r = clamp(float(raw), float(low), float(high))
+    except (TypeError, ValueError):
+        return float(current or 0.0)
+    if q <= 0:
+        return r
+    if current is None:
+        return clamp(round(r / q) * q, float(low), float(high))
+    cur = clamp(float(current), float(low), float(high))
+    if r >= cur + q / 2.0 + h - 1e-9:
+        return clamp(cur + q, float(low), float(high))
+    if r <= cur - q / 2.0 - h + 1e-9:
+        return clamp(cur - q, float(low), float(high))
+    return cur
+
+
+def radio_storm_events_filter(
+    events: list[float] | tuple[float, ...],
+    now: float,
+    *,
+    window_sec: float = 1800.0,
+) -> list[float]:
+    """Отсечь устаревшие метки радиошторма (скользящее окно, без будущего)."""
+    try:
+        now_f = float(now)
+        win = float(window_sec)
+    except (TypeError, ValueError):
+        return []
+    cutoff = now_f - win
+    out = []
+    for t in events or ():
+        try:
+            tf = float(t)
+        except (TypeError, ValueError):
+            continue
+        if cutoff < tf <= now_f:
+            out.append(tf)
+    return sorted(out)
+
+
 def trv_setpoint_resend_due(
     *,
     now: float,
@@ -870,23 +998,30 @@ def trv_write_gate(
     max_writes_per_hour: int = 6,
     saturate_hi: float | None = None,
     saturate_margin: float = 1.0,
+    quarantine: bool = False,
+    quarantine_probe_sec: float = 3600,
+    quarantine_since: float = 0.0,
+    last_shutdown_change: float = 0.0,
+    shutdown_repeat_sec: float = 1800,
 ) -> str | None:
     """Можно ли слать set_temperature на TRV.
 
     Возвращает None если писать можно, иначе код отказа:
     ``trv_unavailable`` / ``no_change`` / ``already_on_device`` /
-    ``cooldown`` / ``trv_stuck_backoff`` / ``rate_limited``.
+    ``cooldown`` / ``trv_stuck_backoff`` / ``rate_limited`` / ``radio_quarantine``.
 
     urgency:
       - ``normal`` — полный cooldown
       - ``urgent`` — недогрев/boost: короткий пол ``urgent_min_sec``, не каждый тик
       - ``forced`` — прокрутка: без cooldown, но с потолком часа и stuck-backoff
-      - ``shutdown`` — выключение: одна команда минимума, повторы режет dedup
+      - ``shutdown`` — выключение: первый минимум сразу и вне бюджета; повторы
+        при самопроизвольном дрейфе уставки головы — не чаще shutdown_repeat_sec
 
     Бюджет ``max_writes_per_hour`` режет всех, кроме ``shutdown``.
     Гостиная 16.11: 771 запись/сутки и пик 65/час — ``forced`` обходил потолок,
     мёртвая голова продолжала получать максимум.
     ``saturate_hi``: желаемое и уже стоящее оба у упора клапана — не двигать шток.
+    ``quarantine``: радиошторм головы — только редкий пробник уставки.
     """
     if climate_state in (None, "unavailable", "unknown"):
         return "trv_unavailable"
@@ -934,11 +1069,26 @@ def trv_write_gate(
                 return "already_on_device"
         except (TypeError, ValueError):
             pass
-    # Выключение: повторы уже отсечены dedup / already_on_device.
-    # Потолок часа не должен оставить клапан открытым.
+    # Первое выключение закрывает клапан сразу и мимо бюджета. Повтор — только
+    # по своему таймеру: иначе голова, сама пляшущая уставкой 19↔20 в OFF,
+    # получала бы минимум каждый тик (dedup смотрит на reported, а он гуляет).
     if urgency == "shutdown":
+        try:
+            last_sd = float(last_shutdown_change or 0.0)
+            repeat = float(shutdown_repeat_sec)
+        except (TypeError, ValueError):
+            last_sd, repeat = 0.0, 1800.0
+        if last_sd > 0.0 and repeat > 0 and (now_f - last_sd) < repeat:
+            return "cooldown"
         return None
     try:
+        if quarantine:
+            probe = float(quarantine_probe_sec)
+            # Час тишины отсчитываем от входа в карантин (или последней нашей
+            # записи, если она позже) — не отвечаем шторму немедленной записью.
+            ref = max(last, float(quarantine_since or 0.0))
+            if ref <= 0.0 or (now_f - ref) < probe:
+                return "radio_quarantine"
         if int(writes_last_hour) >= int(max_writes_per_hour) > 0:
             return "rate_limited"
     except (TypeError, ValueError):

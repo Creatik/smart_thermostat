@@ -43,6 +43,10 @@ from .helpers import (
     valve_learning_blocked as _valve_learning_blocked,
     valve_ref_setpoint as _valve_ref_setpoint,
     heat_delivery_state as _heat_delivery_state,
+    aggregate_room_temperature as _aggregate_room_temperature,
+    cap_open_plateau_setpoint as _cap_open_plateau_setpoint,
+    quantized_hysteretic_step as _quantized_hysteretic_step,
+    sensor_became_available as _sensor_became_available,
 )
 from .inputs import Inputs
 from .pid import PIDController
@@ -127,6 +131,11 @@ class SmartOffsetController(
         self._local_invalid_logged = False
         # погода снята, пока клапан упёрт в максимум
         self._weather_suppressed = False
+        # погода идёт в надбавку к уставке клапана, а не в цель комнаты
+        self.weather_valve_bias: float = 0.0
+        self.control_paused: bool = False
+        self.radio_quarantine: bool = False
+        self.unsolicited_radio_events: int = 0
         # ранняя посадка уже срезала уставку — не открывать обратно на кванте
         self._approach_hold = False
 
@@ -308,6 +317,7 @@ class SmartOffsetController(
     # lifecycle
     # -------------------------
     async def async_start(self):
+        self._restore_radio_state()
         self._heating_rate = self.storage.get_heating_rate(self.entry.entry_id)
         self._overshoot_count = self.storage.get_overshoot_count(self.entry.entry_id)
         if hasattr(self.storage, "get_change_count"):
@@ -400,6 +410,7 @@ class SmartOffsetController(
         await self._tick(None)
 
     async def reset_offset(self):
+        self._clear_radio_quarantine()
         await self.storage.set_offset(self.entry.entry_id, 0.0, reason="manual_reset")
         self._pending_offset_delta = 0.0
         self._last_offset_update = None
@@ -414,6 +425,8 @@ class SmartOffsetController(
             duration = int(self.opt(CONF_BOOST_DURATION_SEC) or DEFAULT_BOOST_DURATION_SEC)
         # Авто-boost на скачке расписания дольше обычного ручного (до 1 ч)
         duration = max(30, min(int(duration), 3600))
+        if trigger:
+            self._clear_radio_quarantine()
 
         self._cancel_boost()
         self.boost_active = True
@@ -781,9 +794,13 @@ class SmartOffsetController(
             t = _to_float(new_state.state)
             if t is None or not (-40.0 <= t <= 80.0):
                 return
+            old_state = event.data.get("old_state")
+            old_val = old_state.state if old_state is not None else None
+            if not _sensor_became_available(old_val, new_state.state):
+                return
 
             LOGGER.info(
-                "Sensor %s became available for %s (value: %.1f°C) → trigger tick",
+                "Sensor %s recovered from unavailable for %s (value: %.1f°C) → trigger tick",
                 entity_id, self.entry.entry_id, t
             )
             await self.trigger_once(force=True)
@@ -861,7 +878,11 @@ class SmartOffsetController(
             )
             self._startup_attempts = 0
 
-        t_room = sum(temps) / len(temps)
+        t_room = _aggregate_room_temperature(
+            temps, spread_max=float(ROOM_SENSOR_SPREAD_MAX)
+        )
+        if t_room is None:
+            t_room = sum(temps) / len(temps)
 
         climate_state = self.hass.states.get(climate_entity)
         if climate_state is None or climate_state.state in ("unavailable", "unknown"):
@@ -917,8 +938,29 @@ class SmartOffsetController(
             )
         self._weather_suppressed = suppressed
 
+        # Погода подсвечивает уставку клапана отдельной ступенью с гистерезисом,
+        # а не сдвигает цель комнаты (иначе при цели 23 контур целился в 24.8 и
+        # переключение weather_suppressed сбивало stable_learn и PID).
+        raw_weather_bias = 0.0 if suppressed else self.ff.weather_delta()
+        new_weather_bias = _quantized_hysteretic_step(
+            raw_weather_bias,
+            self.weather_valve_bias,
+            quantum=float(WEATHER_BIAS_QUANTUM),
+            hysteresis=float(WEATHER_BIAS_HYSTERESIS),
+            low=0.0,
+            high=float(WEATHER_VALVE_BIAS_MAX),
+        )
+        if abs(new_weather_bias - self.weather_valve_bias) > 1e-9:
+            LOGGER.debug(
+                "Weather valve bias %.2f → %.2f (raw=%.2f)",
+                self.weather_valve_bias,
+                new_weather_bias,
+                raw_weather_bias,
+            )
+            self.weather_valve_bias = new_weather_bias
+
         t_effective = self.ff.effective_target(
-            t_target, hvac_mode, skip_weather=suppressed
+            t_target, hvac_mode, skip_weather=True
         )
         eco = self.preset_target(PRESET_ECO)
         if eco is None:
@@ -1138,7 +1180,6 @@ class SmartOffsetController(
                     t_trv = _round_step(
                         _clamp(t_trv - stuck_step, trv_min, trv_max), step_min
                     )
-                    self.last_action = "stuck_overtemp_down"
                     self._stuck_ref_temp = t_room
                     self._stuck_ref_time = now_mono
                     return t_trv, True
@@ -1147,10 +1188,10 @@ class SmartOffsetController(
 
         # Stuck-underheat: ошибка от цели карточки, не от погодной надбавки.
         e_heat = e if e_demand is None else e_demand
-        # (e > deadband), но за stuck_seconds не поднялась даже на stuck_min_drop
-        # — вероятно, команда уставки потеряна (Zigbee) или клапан закрыт.
-        # Переотправляем уставку на следующем тике и открываем клапан, если
-        # он настроен. Уставку не трогаем — PID уже вычислил правильную.
+        # За stuck_seconds комната не поднялась даже на stuck_min_drop.
+        # Сообщаем флагом наверх; форсировать повтор уставки есть смысл только
+        # если reported на голове расходится с расчётом (иначе команда уже там,
+        # и повтор того же числа не создаёт тепло — лишь обходит антидребезг).
         if e_heat > deadband:
             # Уже на максимуме — переотправка тепло не создаёт. Потерянную
             # Zigbee-команду ловит сверка reported vs last_set.
@@ -1172,23 +1213,24 @@ class SmartOffsetController(
                     if self._stuck_cold_ref_temp is not None
                     else t_room
                 )
-                if t_room <= ref_temp + stuck_min_drop:
+                stagnant = t_room <= ref_temp + stuck_min_drop
+                if stagnant:
                     LOGGER.warning(
                         "Stuck-underheat %s: за %d сек комната не нагрелась "
-                        "(%.1f → %.1f) при ошибке %.2f — переотправка уставки",
+                        "(%.1f → %.1f) при ошибке %.2f",
                         self.entry.entry_id,
                         stuck_seconds,
                         ref_temp,
                         t_room,
                         e_heat,
                     )
-                    self.last_action = "stuck_underheat_resend"
-                    self._force_next_control = True
                     await self._set_valve_switch(True)
                 # сброс трекинга: если комната растёт — перезапустится на след. тике
                 self._stuck_cold_active = False
                 self._stuck_cold_ref_temp = None
                 self._stuck_cold_ref_time = None
+                if stagnant:
+                    return t_trv, True
             return t_trv, False
 
         self._stuck_active = False
@@ -1236,6 +1278,8 @@ class SmartOffsetController(
         При окне на полсуток комната остывала при цели 23. Теперь греем
         и учим offset_open; закрыли — возвращаем offset_closed.
         """
+        if not self._window_primed:
+            return
         want = "open" if inp.window_open else "closed"
         have = self.storage.get_window_offset_regime(self.entry.entry_id)
         if have == want:
@@ -1946,7 +1990,13 @@ class SmartOffsetController(
             span_min=SOFT_LANDING_SPAN_MIN,
         )
 
-        t_trv = _round_step(t_target + offset + correction, step_min)
+        t_trv = _round_step(
+            t_target
+            + offset
+            + correction
+            + float(getattr(self, "weather_valve_bias", 0.0) or 0.0),
+            step_min,
+        )
 
         # Анти-недогрев: при e > deadband уставка TRV не ниже room+margin,
         # иначе физический клапан закрыт при «нужно греть» (offset у −3…−6).
@@ -1980,8 +2030,10 @@ class SmartOffsetController(
             await self._set_valve_switch(False)
 
         # stuck logic
+        stuck_hit = False
+        e_demand = float(inp.t_target) - t_room
         if stuck_enable and (not self.window_is_open) and (not self.boost_active):
-            t_trv, _ = await self._handle_stuck_detection(
+            t_trv, stuck_hit = await self._handle_stuck_detection(
                 t_room,
                 e,
                 deadband,
@@ -1993,11 +2045,33 @@ class SmartOffsetController(
                 step_min,
                 trv_min,
                 trv_max,
-                e_demand=float(inp.t_target) - t_room,
+                e_demand=e_demand,
             )
 
+        # Клапан уже на полном ходе по текущей уставке — выше не поднимаем
+        # понапрасну (лишний Δсверх local+travel_margin тепла не добавляет).
+        t_trv = _cap_open_plateau_setpoint(
+            t_trv,
+            self.last_set,
+            self._read_trv_local_temp(inp.climate_entity),
+            travel_margin=float(VALVE_TRAVEL_MARGIN),
+            floor_trv=floor_trv,
+        )
         t_trv = _clamp(t_trv, trv_min, trv_max)
         self.last_target_trv = t_trv
+
+        # Force при залипшем недогреве — только когда команда реально не на
+        # устройстве (потеря Zigbee). Если reported уже равен расчёту, повтор
+        # того же числа бессмысленен; пол недогрева и обычный путь не тронуты.
+        stuck_underheat_force = False
+        if stuck_hit and e_demand > deadband:
+            reported_now = self.trv_reported_setpoint
+            if (
+                reported_now is None
+                or abs(float(reported_now) - float(t_trv)) > float(TRV_REPORTED_EPS)
+            ):
+                self._force_next_control = True
+                stuck_underheat_force = True
 
         # Скорость нагрева ДО anti-spam: при skipped_no_change (типичный
         # тик при греющем TRV) раньше rate не обновлялся вообще.
@@ -2057,7 +2131,11 @@ class SmartOffsetController(
             inp.climate_entity, t_trv, urgency=urg
         )
         if success:
-            if overshoot_capped:
+            if stuck_underheat_force:
+                self.last_action = "stuck_underheat_resend"
+            elif stuck_hit and e < -deadband:
+                self.last_action = "stuck_overtemp_down"
+            elif overshoot_capped:
                 self.last_action = "overshoot_close"
             elif approach_capped:
                 self.last_action = "approach_close"
@@ -2178,6 +2256,8 @@ class SmartOffsetController(
                 await self._end_tick(inp, now_mono)
                 return
 
+            # Режим heat и контур недогрева не ждём на медленный контакт окна;
+            # смену parked offset до примирования держит _align_window_offset.
             await self._set_trv_hvac_mode(inp.climate_entity, HVACMode.HEAT)
 
             # Окно не обрывает тик: цель держим и при открытом окне.

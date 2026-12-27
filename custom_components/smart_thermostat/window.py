@@ -115,15 +115,28 @@ class WindowMixin:
         )
         self._window_debounce_unsub = async_call_later(self.hass, float(wait), _fire)
 
+    def _window_sensors_known(self) -> bool:
+        """Хотя бы один настроенный контакт уже сообщил известное состояние."""
+        if not self._window_entities:
+            return True
+        for ent in self._window_entities:
+            st = self.hass.states.get(ent)
+            if st is not None and st.state not in ("unknown", "unavailable", "none", ""):
+                return True
+        return False
+
     def _apply_window_commit(
         self, now: float, room: Optional[float] = None, *, allow_prime: bool = False
     ) -> bool:
-        """Сырой contact → устойчивое window_is_open. True, если коммит сменился."""
+        """Сырой contact → устойчивое window_is_open. True, если коммит сменился.
+
+        unknown/unavailable контакт при старте — ещё не «закрыто»: ждём первый
+        факт без смены режима offset. Приминг работает и из события датчика.
+        """
+        if not self._window_primed and not self._window_sensors_known():
+            return False
         raw = self._window_raw_open()
         if not self._window_primed:
-            if not allow_prime:
-                return False
-            # Уже открытое окно после рестарта не ждёт debounce.
             self._window_primed = True
             self._window_pending_since = None
             changed = raw != self.window_is_open

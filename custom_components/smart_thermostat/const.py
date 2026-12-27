@@ -490,14 +490,31 @@ LOCAL_STUCK_COMMAND_SEC = 1800     # столько уже командовал�
 # Zigbee / батареи Yandex TRV. Антиспам жёстче «просто cooldown»:
 TRV_STUCK_RESEND_SEC = 3600       # local stuck / −0.01 — probe раз в час
 TRV_URGENT_MIN_SEC = 600          # даже недогрев/boost не чаще 10 мин
-TRV_MAX_WRITES_PER_HOUR = 6       # потолок команд на голову (shutdown — одна команда закрытия)
+TRV_MAX_WRITES_PER_HOUR = 6       # потолок set_temperature/час (первый shutdown — сразу)
 TRV_REPORTED_EPS = 0.3            # уже на устройстве (±) — не слать снова
 TRV_WRITE_QUANTUM = 1.0           # радио: 24, не 23.5 — шток Yandex ходит дискретно
 TRV_MISMATCH_RESEND_SEC = 900     # потерянная команда — не чаще 15 мин
 # Гостиная 01–03.12: голова ушла в system_mode=off, HA-снимок «heat» устарел.
-# set_hvac_mode отправлен один раз, потерялся — дедуп по last_hvac_mode больше
-# не повторял, комната мёрзла сутки при offset=6. Сверка режима с backoff:
-TRV_MODE_MISMATCH_RESEND_SEC = 900  # переотправка heat не чаще 15 мин
+# Сверка живого state устройства с backoff и потолком, по факту устройства,
+# а не по памяти last_hvac_mode (иначе в OFF самовольный heat головы не лечился).
+TRV_MODE_MISMATCH_RESEND_SEC = 900  # переотправка режима не чаще 15 мин
+TRV_MODE_MAX_WRITES_PER_HOUR = 4    # потолок set_hvac_mode/час отдельно от 6 уставок
+TRV_SHUTDOWN_REPEAT_SEC = 1800      # повтор минимума в OFF при скачке головы — раз в 30 мин
+# Предохранитель радиошторма (спальня 25.12: сама писала 19↔20 десятки раз за
+# ночь, announce/report-шторм). Непрошеные смены reported уставки/режима вне
+# тихого окна после нашей команды копятся 30 мин: ≥5 → пробники раз в час.
+TRV_UNSOLICITED_WINDOW_SEC = 1800
+TRV_UNSOLICITED_MAX_EVENTS = 5
+TRV_UNSOLICITED_QUIET_SEC = 120
+TRV_QUARANTINE_PROBE_SEC = 3600
+# Погода — ограниченная подсветка уставки клапана (не сдвиг цели комнаты):
+# 0..2 °C, шаг 0.5 °C с гистерезисом, чтобы не сбивать стабильность/PID.
+WEATHER_VALVE_BIAS_MAX = 2.0
+WEATHER_BIAS_QUANTUM = 0.5
+WEATHER_BIAS_HYSTERESIS = 0.15
+# Расхождение комнатных датчиков ≥1 °C: среднее смешивает соседнюю тёплую кухню
+# с гостиной (27.12: 23.1 + 24.1 → 23.6 и закрытие радиатора гостиной).
+ROOM_SENSOR_SPREAD_MAX = 1.0
 TRV_HYSTERESIS = 1.0                # дребезг 22↔23 (гостиная 02.12): шаг < 1° не пишем
 # Открытое окно: тепло уходит в улицу, дрожать уставкой смысла нет. Логику цели
 # (кап до эко, offset_open) не трогаем — только реже радио. Рутинную запись и

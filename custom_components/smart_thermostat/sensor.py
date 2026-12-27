@@ -104,6 +104,7 @@ ACTION_MAPPING = {
     "waiting_sensors": "waiting",
     "init_error_retry": "init",
     "set_hvac_mode_failed": "error",
+    "radio_quarantine": "radio_quarantine",
 }
 
 
@@ -189,6 +190,18 @@ SENSORS = (
         key="heat_delivery",
         device_class=SensorDeviceClass.ENUM,
         options=["flowing", "absent", "unknown"],
+        diagnostic=True,
+    ),
+    SensorDefinition(
+        key="radio_status",
+        device_class=SensorDeviceClass.ENUM,
+        options=["normal", "quarantine"],
+        diagnostic=True,
+    ),
+    SensorDefinition(
+        key="radio_writes_24h",
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=0,
         diagnostic=True,
     ),
     SensorDefinition(
@@ -393,13 +406,23 @@ class SmartOffsetDebugSensor(SensorEntity):
                 is_active = active and self.hass.loop.time() < until
                 return "on" if is_active else "off"
             
-            # Обработка control_paused сенсора
+            # Обработка control_paused сенсора: открытое окно — обычный режим,
+            # не пауза контура (plans/window-open-is-normal.md)
             elif k == "control_paused":
-                wo = getattr(self.controller, "window_is_open", False)
-                ba = getattr(self.controller, "boost_active", False)
-                until = getattr(self.controller, "boost_until", 0)
-                paused = wo or (ba and self.hass.loop.time() < until)
+                paused = bool(getattr(self.controller, "control_paused", False))
                 return "on" if paused else "off"
+
+            elif k == "radio_status":
+                return (
+                    "quarantine"
+                    if bool(getattr(self.controller, "radio_quarantine", False))
+                    else "normal"
+                )
+
+            elif k == "radio_writes_24h":
+                if hasattr(self.controller, "radio_writes_last_24h"):
+                    return self.controller.radio_writes_last_24h()
+                return 0
             
             # Обработка heat_delivery сенсора (диагностика источника тепла)
             elif k == "heat_delivery":

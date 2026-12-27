@@ -196,7 +196,9 @@ class Feedforward:
         return float(self._opt(CONF_ECO_OFFSET) or 0.0)
 
     def get_outdoor_temp(self) -> Optional[float]:
-        sensor = self._opt(CONF_OUTDOOR_SENSOR)
+        # Legacy-опции записей: outdoor_sensor_entity переименовывали, в живых
+        # config_entries остался outdoor_sensor — читаем оба ключа.
+        sensor = self._opt(CONF_OUTDOOR_SENSOR) or self._opt("outdoor_sensor")
         if sensor:
             st = self.hass.states.get(sensor)
             t = to_float(st.state if st else None)

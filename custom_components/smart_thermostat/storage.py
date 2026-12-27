@@ -671,3 +671,61 @@ class OffsetStorage:
             entry_data = self._data.setdefault(entry_id, {})
             entry_data["change_count"] = int(count)
         await self.async_save()
+
+    def get_radio_snapshot(self, entry_id: str) -> Dict[str, Any]:
+        """Радиосостояние для восстановления после рестарта/перезагрузки записи."""
+        raw = self._data.get(entry_id, {})
+        if not isinstance(raw, dict):
+            return {}
+        cutoff = time.time() - 86400.0
+        cmds = []
+        for item in raw.get("radio_commands") or []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                ts = float(item.get("ts", 0.0))
+            except (TypeError, ValueError):
+                continue
+            kind = item.get("kind")
+            if ts >= cutoff and kind in ("temp", "mode"):
+                cmds.append({"ts": ts, "kind": kind})
+        return {
+            "last_set": raw.get("last_trv_set"),
+            "last_change_ts": raw.get("last_trv_change_ts", 0.0),
+            "commands": cmds,
+        }
+
+    async def record_radio_command(
+        self,
+        entry_id: str,
+        kind: str,
+        ts: float,
+        *,
+        setpoint: Optional[float] = None,
+    ) -> None:
+        """Запомнить фактически отправленную команду TRV (temp/mode) и время.
+
+        Сохранение через штатный debounce сливается с записью истории тика —
+        без лишнего перезаписывания всего JSON ради каждой команды.
+        """
+        if kind not in ("temp", "mode"):
+            return
+        ts_f = float(ts)
+        async with self._lock:
+            entry_data = self._data.setdefault(entry_id, {})
+            cutoff = time.time() - 86400.0
+            cmds = []
+            for item in entry_data.get("radio_commands") or []:
+                if isinstance(item, dict):
+                    try:
+                        if float(item.get("ts", 0.0)) >= cutoff and item.get("kind") in ("temp", "mode"):
+                            cmds.append({"ts": float(item["ts"]), "kind": item["kind"]})
+                    except (TypeError, ValueError, KeyError):
+                        continue
+            cmds.append({"ts": ts_f, "kind": kind})
+            entry_data["radio_commands"] = cmds[-200:]
+            if kind == "temp":
+                entry_data["last_trv_change_ts"] = ts_f
+                if setpoint is not None:
+                    entry_data["last_trv_set"] = float(setpoint)
+        await self.async_save()

@@ -25,12 +25,14 @@ from .const import (
     CONF_CLIMATE,
     PRESET_NONE,
     PRESET_MODES,
+    ROOM_SENSOR_SPREAD_MAX,
 )
 # берём из helpers.py, локальные копии плодить не нужно (см. правила проекта)
 from .helpers import (
     normalize_entity_list as _normalize_entity_list,
     to_float as _to_float,
     thermostat_device_label as _thermostat_device_label,
+    aggregate_room_temperature as _aggregate_room_temperature,
 )
 
 
@@ -107,7 +109,9 @@ class SmartThermostatVirtual(ClimateEntity):
         if not temps:
             return None
 
-        return sum(temps) / len(temps)
+        return _aggregate_room_temperature(
+            temps, spread_max=float(ROOM_SENSOR_SPREAD_MAX)
+        )
 
     @property
     def native_current_temperature(self) -> float | None:
@@ -171,23 +175,13 @@ class SmartThermostatVirtual(ClimateEntity):
         self._attr_hvac_mode = hvac_mode
         self.async_write_ha_state()
 
-        # Передаём режим реальному TRV
-        real_climate = self.entry.data.get(CONF_CLIMATE)
-        if real_climate:
-            if hvac_mode == HVACMode.OFF:
-                service = "turn_off"
-                try:
-                    await self.hass.services.async_call("climate", service, {"entity_id": real_climate}, blocking=True)
-                except Exception:
-                    # Fallback: низкая уставка, если turn_off не поддерживается
-                    trv_min = self.min_temp
-                    await self.hass.services.async_call("climate", "set_temperature", {"entity_id": real_climate, ATTR_TEMPERATURE: trv_min}, blocking=True)
-            else:
-                service = "turn_on"
-                await self.hass.services.async_call("climate", service, {"entity_id": real_climate}, blocking=True)
-
-            # Перезапуск контроллера
-            await self.controller.trigger_once(force=True)
+        # Физический TRV трогает только контроллер через TrvRadioMixin (один
+        # гейт, бюджет и сверка reported). Прямые turn_on/off шли мимо бюджета
+        # и затем дублировались в _handle_hvac_off. Явный выбор режима
+        # пользователем сбрасывает backoff этого режима на одну попытку.
+        if hasattr(self.controller, "reset_mode_pacing"):
+            self.controller.reset_mode_pacing(hvac_mode.value)
+        await self.controller.trigger_once(force=False)
 
     async def async_turn_on(self) -> None:
         """Turn the entity on."""
@@ -242,6 +236,9 @@ class SmartThermostatVirtual(ClimateEntity):
             ),
             "setpoint_sync": getattr(self.controller, "trv_setpoint_sync", "unknown"),
             "mode_sync": getattr(self.controller, "trv_mode_sync", "unknown"),
+            "weather_valve_bias": getattr(self.controller, "weather_valve_bias", None),
+            "radio_quarantine": bool(getattr(self.controller, "radio_quarantine", False)),
+            "unsolicited_radio_events": getattr(self.controller, "unsolicited_radio_events", 0),
             "valve_switch": getattr(self.controller, "_get_valve_switch", lambda: None)(),
         }
 
