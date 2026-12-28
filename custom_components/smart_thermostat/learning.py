@@ -13,6 +13,7 @@ from .helpers import (
     local_is_rising as _local_is_rising_helper,
     offset_deadband_trim_adjustment as _offset_deadband_trim_adjustment,
     offset_write_within_budget as _offset_write_within_budget,
+    target_step_needs_boost as _target_step_needs_boost,
     room_is_rising as _room_is_rising_helper,
     saturated_offset_step as _saturated_offset_step,
     schedule_target_step as _schedule_target_step,
@@ -146,6 +147,20 @@ class OffsetLearningMixin:
         # 2) Авто-boost: сразу TRV=max и открыть клапан на TARGET_STEP_BOOST_SEC.
         # Мёртвая голова (local −0.01 / unavailable) максимум не получает:
         # пол offset уже поднят, активный контур откроет клапан, когда датчик оживёт.
+        if not _target_step_needs_boost(
+            e, min_deficit=float(TARGET_STEP_BOOST_MIN_DEFICIT)
+        ):
+            # Комната уже почти у цели: пол offset поднят выше, максимальный
+            # форс на 30° не нужен — клапан откроется мягко в контуре этого тика.
+            self.last_action = "target_step_warmup"
+            LOGGER.info(
+                "Schedule step up %.1f→%.1f: мягкий прогрев без boost (дефицит e=%.2f < %.1f)",
+                prev,
+                cur,
+                e,
+                float(TARGET_STEP_BOOST_MIN_DEFICIT),
+            )
+            return
         if self._trv_radio_dead(inp.climate_entity):
             LOGGER.info(
                 "Schedule step up %.1f→%.1f: boost пропущен, голова не отвечает",

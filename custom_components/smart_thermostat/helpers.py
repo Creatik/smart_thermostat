@@ -216,6 +216,59 @@ def underheat_trv_floor(
     return None
 
 
+def underheat_flow_floor(
+    t_local: float | None,
+    error: float,
+    deadband: float,
+    *,
+    local_margin: float = 1.0,
+    step: float = 0.5,
+) -> float | None:
+    """Пол уставки, при котором клапан реально просит тепло, вне deadband при недогреве.
+
+    У TRV шток пропорционален ``уставка − local``: срез посадки до room+margin
+    может лечь ниже температуры самого радиатора (детская 28.12: set 24 при
+    local 24.3 и room 22.3 — клапан закрыт, комната остывает при e=0.7 > db=0.3).
+    Пол считается вверх с шагом step, чтобы округление не опустило ниже пола.
+    Внутри мёртвой зоны не вмешиваемся (инвариант hold сохраняется).
+    """
+    try:
+        if float(error) <= float(deadband) or t_local is None:
+            return None
+        base = float(t_local) + float(local_margin)
+        st = float(step)
+    except (TypeError, ValueError):
+        return None
+    return quantize_trv_write(base, st if st > 0 else 1.0, ceil=True)
+
+
+def valve_at_closed_rail(
+    setpoint: float | None,
+    t_local: float | None,
+    *,
+    travel_margin: float = 2.0,
+) -> bool:
+    """Клапан уже полностью закрыт по ходу: уставка ≤ local − travel_margin.
+
+    Шагать уставку ещё ниже в этом положении физически бессмысленно — тепло
+    уже перекрыто, а лишняя команда лишь будит радио и мотор.
+    """
+    try:
+        if setpoint is None or t_local is None:
+            return False
+        return float(setpoint) <= float(t_local) - float(travel_margin) + 1e-9
+    except (TypeError, ValueError):
+        return False
+
+
+def target_step_needs_boost(error: float, *, min_deficit: float) -> bool:
+    """Нужен ли максимальный авто-boost при скачке цели, или хватит мягкого пола."""
+    try:
+        return float(error) >= float(min_deficit) - 1e-9
+    except (TypeError, ValueError):
+        return False
+
+
 def overshoot_trv_ceiling(
     t_room: float,
     error: float,

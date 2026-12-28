@@ -42,12 +42,18 @@ class WindowMixin:
 
         async def _on_window_change(_event):
             # Не коммитим сырой contact: дребезг не должен закрывать клапан.
+            primed_before = self._window_primed
             changed = self._apply_window_commit(
                 self.hass.loop.time(), self._peek_room_temp()
             )
             self._arm_window_debounce()
             if changed:
                 await self.trigger_once(force=True)
+                self._notify()
+            elif not primed_before and self._window_primed:
+                # Первое реальное состояние окна после старта: сразу считаем
+                # контур с уже известным окном (без force — штатный гейт).
+                await self.trigger_once(force=False)
                 self._notify()
 
         self._unsub_window = async_track_state_change_event(

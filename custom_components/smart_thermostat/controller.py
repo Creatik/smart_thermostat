@@ -47,6 +47,8 @@ from .helpers import (
     cap_open_plateau_setpoint as _cap_open_plateau_setpoint,
     quantized_hysteretic_step as _quantized_hysteretic_step,
     sensor_became_available as _sensor_became_available,
+    underheat_flow_floor as _underheat_flow_floor,
+    valve_at_closed_rail as _valve_at_closed_rail,
 )
 from .inputs import Inputs
 from .pid import PIDController
@@ -133,6 +135,7 @@ class SmartOffsetController(
         self._weather_suppressed = False
         # погода идёт в надбавку к уставке клапана, а не в цель комнаты
         self.weather_valve_bias: float = 0.0
+        self._weather_bias_last_mono: float = 0.0
         self.control_paused: bool = False
         self.radio_quarantine: bool = False
         self.unsolicited_radio_events: int = 0
@@ -206,6 +209,7 @@ class SmartOffsetController(
         # stuck logic
         self._force_next_control = False
         self._stuck_active = False
+        self._stuck_overtemp_cap: Optional[float] = None
         self._stuck_ref_temp: Optional[float] = None
         self._stuck_ref_time: Optional[float] = None
         self._stuck_bias = 0.0
@@ -716,6 +720,7 @@ class SmartOffsetController(
         self._stable_target = None
         self._stable_last_set = None
         self._stuck_active = False
+        self._stuck_overtemp_cap = None
         self._stuck_ref_temp = None
         self._stuck_ref_time = None
         self._stuck_bias = 0.0
@@ -956,6 +961,14 @@ class SmartOffsetController(
             high=float(WEATHER_VALVE_BIAS_MAX),
         )
         if abs(new_weather_bias - self.weather_valve_bias) > 1e-9:
+            last_step = float(getattr(self, "_weather_bias_last_mono", 0.0) or 0.0)
+            if last_step > 0.0 and (
+                now_mono - last_step < float(WEATHER_BIAS_MIN_STEP_SEC) - 1e-9
+            ):
+                new_weather_bias = self.weather_valve_bias
+            else:
+                self._weather_bias_last_mono = now_mono
+        if abs(new_weather_bias - self.weather_valve_bias) > 1e-9:
             LOGGER.debug(
                 "Weather valve bias %.2f → %.2f (raw=%.2f)",
                 self.weather_valve_bias,
@@ -1185,29 +1198,62 @@ class SmartOffsetController(
         trv_min: float,
         trv_max: float,
         e_demand: Optional[float] = None,
+        t_local: Optional[float] = None,
     ) -> Tuple[float, bool]:
+        cap = getattr(self, "_stuck_overtemp_cap", None)
         if e < -deadband:
+            # Комната наконец пошла вниз — давление снято, кап больше не держим.
+            ref_now = self._stuck_ref_temp
+            if (
+                cap is not None
+                and ref_now is not None
+                and t_room <= ref_now - stuck_min_drop
+            ):
+                self._stuck_overtemp_cap = None
+                self._stuck_active = False
+                self._stuck_ref_temp = None
+                self._stuck_ref_time = None
+                return t_trv, False
+
             if not self._stuck_active:
                 self._stuck_active = True
                 self._stuck_ref_temp = t_room
                 self._stuck_ref_time = now_mono
-                return t_trv, False
+                return (min(t_trv, cap) if cap is not None else t_trv), False
 
             if self._stuck_ref_time and (
                 now_mono - self._stuck_ref_time >= stuck_seconds
             ):
-                ref_temp = (
-                    self._stuck_ref_temp if self._stuck_ref_temp is not None else t_room
-                )
+                ref_temp = ref_now if ref_now is not None else t_room
                 if t_room >= (ref_temp - stuck_min_drop):
-                    t_trv = _round_step(
-                        _clamp(t_trv - stuck_step, trv_min, trv_max), step_min
+                    # Клапан уже на закрытом упоре (TRV ≤ local − ход): шагать
+                    # ещё ниже бессмысленно — это давало качели 16↔18 (гостиная
+                    # 27.12 22:15–23:51: база писала 18, stuck писал 16).
+                    ref_set = self.last_set if self.last_set is not None else t_trv
+                    if _valve_at_closed_rail(
+                        ref_set, t_local, travel_margin=float(VALVE_TRAVEL_MARGIN)
+                    ):
+                        self._stuck_ref_temp = t_room
+                        self._stuck_ref_time = now_mono
+                        return (min(t_trv, cap) if cap is not None else t_trv), False
+                    # Шаг считаем от последней уставки и УДЕРЖИВАЕМ кап между
+                    # тиками (раньше вычитание жило один тик и тут же откатывалось).
+                    anchor = t_trv
+                    if self.last_set is not None:
+                        anchor = min(anchor, self.last_set)
+                    if cap is not None:
+                        anchor = min(anchor, cap)
+                    pushed = _round_step(
+                        _clamp(anchor - stuck_step, trv_min, trv_max), step_min
                     )
+                    self._stuck_overtemp_cap = pushed
                     self._stuck_ref_temp = t_room
                     self._stuck_ref_time = now_mono
-                    return t_trv, True
+                    return min(t_trv, pushed), True
 
-            return t_trv, False
+            return (min(t_trv, cap) if cap is not None else t_trv), False
+
+        self._stuck_overtemp_cap = None
 
         # Stuck-underheat: ошибка от цели карточки, не от погодной надбавки.
         e_heat = e if e_demand is None else e_demand
@@ -2029,6 +2075,22 @@ class SmartOffsetController(
         if floor_trv is not None and t_trv < floor_trv:
             t_trv = floor_trv
 
+        # Пол реального открытия относительно самого радиатора: посадка/база
+        # не должны ставить TRV ниже local+margin при e > deadband (детская
+        # 28.12: TRV 24 при local 24.3 и room 22.3 — клапан закрыт, комната остывала).
+        t_local_active = self._read_trv_local_temp(inp.climate_entity)
+        flow_floor_trv = _underheat_flow_floor(
+            t_local_active,
+            e,
+            deadband,
+            local_margin=float(UNDERHEAT_LOCAL_FLOW_MARGIN),
+            step=step_min,
+        )
+        if flow_floor_trv is not None and t_trv < flow_floor_trv:
+            t_trv = flow_floor_trv
+        non_none_floors = [f for f in (floor_trv, flow_floor_trv) if f is not None]
+        combined_floor = max(non_none_floors) if non_none_floors else None
+
         # Анти-перелёт: при комнате выше цели TRV не выше room−margin,
         # иначе idle + target+offset снова открывает клапан (спальня).
         ceiling_trv = _overshoot_trv_ceiling(
@@ -2044,13 +2106,20 @@ class SmartOffsetController(
         # иначе offset держит 26 при room 23. Потолок посчитан выше (до обучения).
         approach_capped = False
         if approach_ceil is not None and t_trv > approach_ceil + 1e-9:
-            t_trv = _round_step(approach_ceil, step_min)
-            if floor_trv is not None and t_trv < floor_trv:
-                t_trv = floor_trv
-            approach_capped = True
-            await self._apply_approach_offset(inp, room_rising)
-            # Остаточное тепло догреет — внешний клапан закрыть, если есть
-            await self._set_valve_switch(False)
+            target_cap = (
+                max(approach_ceil, flow_floor_trv)
+                if flow_floor_trv is not None
+                else approach_ceil
+            )
+            t_trv = _round_step(target_cap, step_min)
+            if combined_floor is not None and t_trv < combined_floor:
+                t_trv = combined_floor
+            # Режим посадки включаем только если потолок посадки выше пола
+            # открытия клапана — иначе это удержание потока, а не посадка.
+            if flow_floor_trv is None or approach_ceil >= flow_floor_trv - 1e-9:
+                approach_capped = True
+                await self._apply_approach_offset(inp, room_rising)
+                await self._set_valve_switch(False)
 
         # stuck logic
         stuck_hit = False
@@ -2069,6 +2138,7 @@ class SmartOffsetController(
                 trv_min,
                 trv_max,
                 e_demand=e_demand,
+                t_local=t_local_active,
             )
 
         # Клапан уже на полном ходе по текущей уставке — выше не поднимаем
@@ -2076,9 +2146,9 @@ class SmartOffsetController(
         t_trv = _cap_open_plateau_setpoint(
             t_trv,
             self.last_set,
-            self._read_trv_local_temp(inp.climate_entity),
+            t_local_active,
             travel_margin=float(VALVE_TRAVEL_MARGIN),
-            floor_trv=floor_trv,
+            floor_trv=combined_floor,
         )
         t_trv = _clamp(t_trv, trv_min, trv_max)
         self.last_target_trv = t_trv
@@ -2283,9 +2353,16 @@ class SmartOffsetController(
                 await self._end_tick(inp, now_mono)
                 return
 
-            # Режим heat и контур недогрева не ждём на медленный контакт окна;
-            # смену parked offset до примирования держит _align_window_offset.
+            # Режим heat восстанавливаем сразу — он не зависит от контакта окна.
             await self._set_trv_hvac_mode(inp.climate_entity, HVACMode.HEAT)
+
+            if self._window_entities and not self._window_primed:
+                # Контакт окна ещё unknown: уставку по «закрытому» окну вслепую
+                # не пишем (спальня 28.12 10:01: тик ушёл на 25 за 14 мс до
+                # прихода on, окно оказалось открыто, а кулдаун держал 25).
+                self.last_action = "waiting_sensors"
+                await self._end_tick(inp, now_mono)
+                return
 
             # Окно не обрывает тик: цель держим и при открытом окне.
             await self._align_window_offset(inp)
