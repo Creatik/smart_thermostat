@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.2] - 2026-12-29
+
+### Fixed
+- Плоский датчик `local` больше не приравнивается к мёртвому радио: у гостиной после ~8.7 ч покоя `local=24.5` гвард `_local_stuck` навсегда защёлкнулся из-за кумулятивного за сутки размаха уставки, глушил запись уставки часовым `trv_stuck_backoff` (89 тиков за почти сутки, `setpoint_sync = mismatch` при живой голове) и слепил `valve authority` (offset улетал к +6). `_trv_radio_dead` снова определяется строго по инварианту (`unavailable`/`unknown` или `local` вне 5…45).
+- `_read_trv_local_temp` при плоской полке валидного `local` возвращает само значение `local` (гвард власти клапана, поток тепла и посадка видят батарею), а окно трекера полки ротируется раз в `LOCAL_STUCK_SEC` (2 ч) с честным DEBUG-логом вместо «датчик игнорируется».
+- Старт TTT-эпизода — только при начальном дефиците `e ≥ max(TTT_START_MIN_ERROR=0.8, 1.5×deadband)`, а не на кромке `deadband` (устранена череда пустых эпизодов `minutes=0.0 rise=0.00 e0=0.30` каждые 4 мин). Зомби-эпизоды без потока ≥10 мин (`TTT_EPISODE_NO_FLOW_ABORT_SEC`) или со сменившейся целью (>0.4 °C) тихо сбрасываются на DEBUG без записи в `mpd`; отклонённые короткие выборки в финале логируются на уровне DEBUG.
+
 ## [2.6.1] - 2026-12-28
 
 ### Fixed

@@ -159,13 +159,13 @@ class TrvRadioMixin:
         return len(self._trv_write_times)
 
     def _trv_radio_dead(self, entity_id: str) -> bool:
-        """Голова молчит / врёт (−0.01) — не долбить радио.
+        """Голова молчит / local вне 5…45 (−0.01) — не долбить радио.
 
         Yandex TRV: после зависания local=-0.01, state=OFF, а ST продолжал
-        слать уставки и добивал батарею/стек.
+        слать уставки и добивал батарею/стек. Плоская полка валидного local
+        (корпус радиатора стоит в тёплой комнате) — НЕ мёртвая голова: на неё
+        часовой backoff записи не распространяется (гостиная 28–29.12).
         """
-        if self._local_stuck:
-            return True
         state = self.hass.states.get(entity_id)
         if state is None or state.state in ("unavailable", "unknown"):
             return True

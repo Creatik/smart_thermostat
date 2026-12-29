@@ -434,6 +434,11 @@ HEATING_RATE_MAX = 0.25            # 4 мин/°C — выше = выброс с
 # и вытеснили живые ~40 мин/°. Чугун так не греет — такую выборку не пишем.
 TTT_MPD_MIN = 8.0                  # мин/°C: быстрее — выброс, не память
 TTT_MIN_RISE = 0.6                 # °C подъёма за эпизод: 0.3–0.4 на шаге датчика дали шумный mpd=70
+# Старт TTT-эпизода — не на кромке deadband (на e0=0.30 мерцание потока давало
+# пачки пустых эпизодов minutes=0.0 каждые 4 мин). Сброс зомби-эпизода без INFO.
+TTT_START_MIN_ERROR = 0.8
+TTT_EPISODE_NO_FLOW_ABORT_SEC = 600
+TTT_EPISODE_TARGET_CHANGE_TOL = 0.4
 HEATING_RATE_DT_MIN = 0.25         # мин. интервал выборки, мин
 HEATING_RATE_DT_MAX = 30.0
 HEATING_RATE_DTEMP_MIN = 0.01      # мин. |ΔT|, °C

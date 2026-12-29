@@ -161,7 +161,8 @@ class TestHonestLastAction(unittest.IsolatedAsyncioTestCase):
     async def test_gate_refusal_replaces_sticky_set_temperature_label(self):
         r = _Radio()
         r.last_change = 9800.0  # прошло 200 с: stuck backoff 3600 с блокирует
-        r._local_stuck = True
+        r._local_stuck = False
+        r.climate_state.attributes["current_temperature"] = -0.01
         r.last_action = "set_temperature"
         sent = await r._set_trv_temperature(
             "climate.trv", 26.0, urgency="urgent"

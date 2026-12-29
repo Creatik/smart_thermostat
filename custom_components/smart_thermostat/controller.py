@@ -49,6 +49,8 @@ from .helpers import (
     sensor_became_available as _sensor_became_available,
     underheat_flow_floor as _underheat_flow_floor,
     valve_at_closed_rail as _valve_at_closed_rail,
+    should_start_heat_episode as _should_start_heat_episode,
+    heat_episode_abort_reason as _heat_episode_abort_reason,
 )
 from .inputs import Inputs
 from .pid import PIDController
@@ -571,10 +573,12 @@ class SmartOffsetController(
         self._cold_start_boost = False
 
     def _read_trv_local_temp(self, climate_entity: str) -> Optional[float]:
-        """Локальная температура клапана, либо None если датчик врёт.
+        """Локальная температура клапана (5…45), либо None если числа нет/вне диапазона.
 
-        −0.01 и застывшая полка при гуляющей уставке не температура радиатора:
-        посадка и холодный старт иначе принимают обрыв за «лёд» или «уже горячо».
+        −0.01 и числа вне 5…45 — обрыв датчика, возвращаем None. А вот плоская
+        полка валидного local (корпус клапана в тёплой комнате стоит на одном
+        числе часами) — валидное показание: возвращаем `usable`, иначе слепнут
+        гвард власти клапана и поток тепла (offset гостиной улетел к +6 на 29.12).
         """
         state = self.hass.states.get(climate_entity)
         if state is None or state.state in ("unavailable", "unknown"):
@@ -621,6 +625,18 @@ class SmartOffsetController(
                 self._local_track_set_lo = self.last_set
             if self._local_track_set_hi is None or self.last_set > self._local_track_set_hi:
                 self._local_track_set_hi = self.last_set
+        flat = now - self._local_track_since
+        if flat >= float(LOCAL_STUCK_SEC):
+            # Ротация окна раз в 2 ч: иначе исторический размах min/max за сутки
+            # навсегда держал бы `stuck=True` на живом клапане.
+            self._local_track_since = now
+            self._local_track_set_lo = self.last_set
+            self._local_track_set_hi = self.last_set
+            if self._local_stuck:
+                self._local_stuck = False
+                LOGGER.debug("TRV %s: окно полки local ротировано", climate_entity)
+            return usable
+
         span = 0.0
         if (
             self._local_track_set_lo is not None
@@ -631,7 +647,6 @@ class SmartOffsetController(
             self._local_track_set_lo is not None
             and self._local_track_set_lo >= usable + LOCAL_STUCK_COMMAND_GAP
         )
-        flat = now - self._local_track_since
         stuck = _local_is_stuck(
             flat,
             span,
@@ -642,16 +657,14 @@ class SmartOffsetController(
         )
         if stuck and not self._local_stuck:
             self._local_stuck = True
-            LOGGER.warning(
-                "TRV %s: local %.1f не меняется %.0f мин при размахе уставки "
-                "%.1f — датчик игнорируется",
+            LOGGER.debug(
+                "TRV %s: local %.1f плоский %.0f мин при размахе уставки %.1f — "
+                "флаг подозрения, значение продолжаем использовать",
                 climate_entity,
                 usable,
                 flat / 60.0,
                 span,
             )
-        if stuck:
-            return None
         return usable
 
     def _command_at_max(self, climate_entity: Optional[str] = None) -> bool:
@@ -1018,8 +1031,25 @@ class SmartOffsetController(
     def _maybe_start_heat_episode(
         self, now_mono: float, t_room: float, t_target: float, deadband: float
     ):
+        # Сначала тихо сбрасываем зомби-эпизод (поток пропал / цель сменилась),
+        # чтобы освободить место настоящему прогреву прямо в этом тике.
+        if self._heat_episode is not None:
+            reason = _heat_episode_abort_reason(
+                self._heat_episode,
+                t_target,
+                bool(getattr(self, "_last_heat_flowing", False)),
+                now_mono,
+                target_change_tol=float(TTT_EPISODE_TARGET_CHANGE_TOL),
+                no_flow_timeout_sec=float(TTT_EPISODE_NO_FLOW_ABORT_SEC),
+            )
+            if reason is not None:
+                self._heat_episode = None
+                LOGGER.debug("TTT episode reset (%s), mpd не менялся", reason)
+
         e = t_target - t_room
-        if e <= deadband:
+        if not _should_start_heat_episode(
+            e, deadband, min_error=float(TTT_START_MIN_ERROR)
+        ):
             return
         if self.window_is_open or self.boost_active:
             return
@@ -1037,6 +1067,7 @@ class SmartOffsetController(
             "max_room": t_room,
             "flow_sec": 0.0,
             "last_ts": now_mono,
+            "last_flow_ts": now_mono,
         }
 
     def _update_heat_episode(self, t_room: float, now_mono: float | None = None):
@@ -1048,12 +1079,10 @@ class SmartOffsetController(
         if now_mono is not None and last_ts is not None:
             dt = now_mono - last_ts
             # Время эпизода идёт только по минутам подтверждённого потока тепла.
-            if (
-                getattr(self, "_last_heat_flowing", False)
-                and not self.window_is_open
-                and 0 < dt <= 1800.0
-            ):
-                ep["flow_sec"] = float(ep.get("flow_sec", 0.0)) + dt
+            if getattr(self, "_last_heat_flowing", False) and not self.window_is_open:
+                if 0 < dt <= 1800.0:
+                    ep["flow_sec"] = float(ep.get("flow_sec", 0.0)) + dt
+                ep["last_flow_ts"] = now_mono
             ep["last_ts"] = now_mono
 
     async def _maybe_finish_heat_episode(
@@ -1080,8 +1109,8 @@ class SmartOffsetController(
             mpd_hi=120.0,
         )
         if mpd is None:
-            LOGGER.info(
-                "TTT skip: minutes=%.1f rise=%.2f e0=%.2f — эпизод короче физики радиатора",
+            LOGGER.debug(
+                "TTT skip (debug): minutes=%.1f rise=%.2f e0=%.2f — эпизод короче физики радиатора",
                 minutes,
                 rise,
                 e0,

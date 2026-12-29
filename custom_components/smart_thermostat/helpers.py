@@ -242,6 +242,57 @@ def underheat_flow_floor(
     return quantize_trv_write(base, st if st > 0 else 1.0, ceil=True)
 
 
+def should_start_heat_episode(
+    error: float,
+    deadband: float,
+    *,
+    min_error: float = 0.8,
+) -> bool:
+    """Старт TTT-эпизода только при реальном дефиците, не на кромке deadband."""
+    try:
+        e = float(error)
+        db = abs(float(deadband))
+        thr = max(float(min_error), 1.5 * db)
+    except (TypeError, ValueError):
+        return False
+    return e >= thr - 1e-9
+
+
+def heat_episode_abort_reason(
+    ep: dict | None,
+    t_target: float,
+    flowing: bool,
+    now_mono: float,
+    *,
+    target_change_tol: float = 0.4,
+    no_flow_timeout_sec: float = 600.0,
+) -> str | None:
+    """Причина тихого сброса незавершённого TTT-эпизода без записи mpd, либо None.
+
+    Условия прогрева изменились до финиша: цель ушла на другой режим или поток
+    пропал надолго — такой эпизод не должен висеть в RAM и не должен учиться.
+    """
+    if not isinstance(ep, dict):
+        return None
+    try:
+        t0_target = float(ep.get("target0"))
+        t_now = float(t_target)
+        now = float(now_mono)
+    except (TypeError, ValueError):
+        return "bad_episode"
+    if abs(t_now - t0_target) > float(target_change_tol):
+        return "target_changed"
+    if not flowing:
+        last_flow = ep.get("last_flow_ts", ep.get("t0"))
+        try:
+            lf = float(last_flow)
+        except (TypeError, ValueError):
+            lf = now
+        if now - lf >= float(no_flow_timeout_sec):
+            return "no_flow_timeout"
+    return None
+
+
 def valve_at_closed_rail(
     setpoint: float | None,
     t_local: float | None,

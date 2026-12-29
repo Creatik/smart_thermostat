@@ -109,7 +109,7 @@ class _Radio(_RADIO.TrvRadioMixin):
         self.trv_setpoint_sync = "unknown"
         self.trv_mode_sync = "unknown"
         self._prev_room_temp = 20.8
-        self._local_stuck = True
+        self._local_stuck = False
         self._force_next_control = True
         self._trv_write_times = []
         self._last_set_direction = 0
@@ -133,6 +133,8 @@ class _Radio(_RADIO.TrvRadioMixin):
 class TestTrvRadio(unittest.IsolatedAsyncioTestCase):
     async def test_rejected_attempt_consumes_force_without_radio(self):
         radio = _Radio()
+        # Настоящая мёртвая голова: local=-0.01 вне диапазона 5…45 (не плоская полка).
+        radio.climate_state.attributes["current_temperature"] = -0.01
 
         sent = await radio._set_trv_temperature(
             "climate.radiator_spalnia", 30.0, urgency="urgent"
