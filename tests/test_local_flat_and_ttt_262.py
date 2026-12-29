@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import enum
 import importlib.util
 from pathlib import Path
@@ -140,6 +141,20 @@ class TestTttEpisodeHygiene(unittest.TestCase):
         self.assertEqual(
             heat_episode_abort_reason(ep, 23.0, False, 1601.0), "no_flow_timeout"
         )
+
+
+class TestHoldMismatchContract(unittest.TestCase):
+    def test_deadband_hold_executes_force_next_control(self):
+        tree = ast.parse((_ROOT / "controller.py").read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "_handle_deadband_hold":
+                attrs = [
+                    n.attr for n in ast.walk(node)
+                    if isinstance(n, ast.Attribute)
+                ]
+                self.assertIn("_force_next_control", attrs)
+                return
+        self.fail("_handle_deadband_hold not found")
 
 
 if __name__ == "__main__":

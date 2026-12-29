@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.3] - 2026-12-29
+
+### Fixed
+- Ветка `_handle_deadband_hold` (`hold`) исполняет `_force_next_control` от сверки `reported` vs `last_set` (инвариант 9). Раньше при потере одной команды на Zigbee и комнате внутри мёртвой зоны `_sync_trv` по 15-минутному backoff выставлял флаг, но `hold` его не читал — команда так и не переотправлялась и `setpoint_sync` навсегда оставался `mismatch`. Переотправка идёт один раз через общий радиогейт (бюджет 6/ч, дедуп, cooldown и защита мёртвой головы внутри гейта сохранены; флаг снимается всегда).
+
 ## [2.6.2] - 2026-12-29
 
 ### Fixed

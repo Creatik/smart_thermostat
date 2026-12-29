@@ -1682,6 +1682,19 @@ class SmartOffsetController(
             self._reset_stability_tracking()
             return True
 
+        # Инвариант 9 в мёртвой зоне: _sync_trv уже выдержал backoff mismatch
+        # и поставил _force_next_control — ветка hold обязана реально послать
+        # уставку через общий гейт (бюджет 6/ч, дедуп, cooldown внутри гейта).
+        # Раньше hold флаг игнорировал и потерянная команда в hold не чинилась.
+        if self._force_next_control:
+            wrote = await self._set_trv_temperature(
+                inp.climate_entity, baseline, urgency="normal"
+            )
+            if wrote:
+                self.last_action = "set_temperature"
+                self.last_target_trv = baseline
+            return True
+
         # PID в удержании не вызывается — сбрасываем, чтобы интеграл не «висел»
         self._reset_pid()
 

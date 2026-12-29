@@ -17,5 +17,5 @@
     "custom_components.smart_thermostat"
   ],
   "requirements": [],
-  "version": "2.6.2"
+  "version": "2.6.3"
 }
